@@ -10,6 +10,8 @@ Local builders need Java on the host `PATH` to compile Ruffle's ActionScript lib
 
 To stage one target, manually dispatch **ShinkiEMU core CI** with a reviewed, Git-tracked attribution JSON and the target triple. Desktop and Android stage standalone inputs; iOS stages an unsigned composition input. The workflow does not allocate a release sequence or upload binaries on a public repository.
 
+Use the tracked [release attribution](.shinki/release-attribution.json) for staging. It records the existing Manager upstream pin and sequence and does not reserve a Git tag.
+
 <table>
   <tr>
     <td width="50%" align="center">
