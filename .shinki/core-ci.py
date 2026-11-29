@@ -4,6 +4,7 @@ import argparse
 import json
 import os
 from pathlib import Path
+import shutil
 import subprocess
 import sys
 
@@ -110,7 +111,7 @@ def setup_host(host, env):
     elif host == "x86_64-unknown-linux-gnu" and env.get("GITHUB_ACTIONS") == "true":
         run("sudo", "apt-get", "update", env=env)
         run("sudo", "apt-get", "install", "-y", "pkg-config", "libasound2-dev",
-            "libxkbcommon-dev", "libwayland-dev", env=env)
+            "libxkbcommon-dev", "libwayland-dev", "openjdk-17-jre-headless", env=env)
     elif host.endswith("-apple-darwin"):
         env["MACOSX_DEPLOYMENT_TARGET"] = "13.0"
 
@@ -172,6 +173,8 @@ def main():
     if host != expected_host:
         parser.error(f"{target} requires a {expected_host} runner, found {host}")
     setup_host(host, env)
+    if not shutil.which("java", path=env["PATH"]):
+        parser.error("Java is required on the host PATH to compile Ruffle's ActionScript library")
     env.setdefault("CARGO_TARGET_DIR", str(out.parent / "cargo-target"))
     env.setdefault("SHINKI_EMU_WORK_ROOT", str(out.parent / "native-work"))
     flags = ["--manifest-path", MANIFEST, "--locked", "--release", "--lib", "-p", PACKAGE,
