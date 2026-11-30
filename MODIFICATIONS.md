@@ -1,10 +1,58 @@
 # Upstream integration
 
-`shinki-latest` merges upstream `main` at `b5de417e4cff681bd2afb929e22e903d64602456`, preserving the published Shinki history. The adapter uses Rust 1.98 and edition 2024.
+The Shinki adapter was replayed onto upstream `main` at
+`3ee43dab43854e2f9c614dd1d26213e17911d877` (2026-11-05, `fix 0E`). The replay
+used Rust 1.98 and edition 2024. The previous integration base was
+`b5de417e4cff681bd2afb929e22e903d64602456`. The `shinki` merge preserves both
+the replay and the previous default history through
+`581fbafa7dbdb9fe6b4ecc7cfe09fd044632c1dd`.
 
 The embedded frontend uses upstream's shared `frame_presenter` and refactored wgpu renderer, including gamma-space composition, text effects and frame budgets. Offscreen capture, explicit per-runtime fonts and encodings, host modal services, live child-thread completion and decoder-owned shutdown remain integrated.
 
 Message wrapping, ruby spans, continued-page cursors and caret placement pass the selected runtime font through the upstream layout helpers. Embedded bootstrap supplies its display encoding to the new runtime constructor and leaves native clock-jump filtering to the engine, including clock-freeze sections.
+
+## Replay record
+
+The original adapter started at upstream `6550460beb2012781cdaffdf18da59780de422ef`.
+Its integration merge `4671406df1ea61164862e2d1c7e139dac4dc5afb` incorporated
+the previous base `b5de417e`; that commit is also the merge base of the
+previous default and the adapter replay.
+
+Directly replaying `d308520` conflicted in `.gitignore`, `Cargo.toml`,
+`README.md`, `crates/ethornell-app/src/{host_dialog,lib,native_graph_sys92,snapshot,user_files,window}.rs`,
+`crates/ethornell-audio/src/lib.rs`, `crates/ethornell-render/src/lib.rs` and
+`crates/ethornell-vm/src/lib.rs`. That attempt was aborted. The manual replay
+uses the already resolved adapter delta of `4671406` against its upstream
+second parent (`cherry-pick -m 2`), preserving these five earlier commits
+together with their integration resolutions:
+
+- `d308520`: C ABI v3 adapter, offscreen rendering, host services, display
+  localization, per-runtime fonts and session-owned audio shutdown.
+- `dee3d09`: rename to `shinki-emu-ethornell-rs` and core build manifest.
+- `f159d60`: pin the ShinkiEMU ABI/build helper.
+- `24af94e`: accept Linux x64 GNU for the embedded adapter.
+- `4671406`: adapt those hooks to upstream's shared compositor and renderer.
+
+The manual replay conflicted only in `README.md`. The merge retains the
+upstream Claims section, the adapter documentation, and the previous default
+branch's description of desktop auto-detection, which the replay still
+supports. Upstream VM, archive, native call and resource fixes from the new
+base remain intact; the adapter adds no title whitelist. The upstream
+`DEFAULT_GAME_ID = "Tayutama2TV"` fallback is unchanged upstream code.
+
+The remaining commits replayed individually and cleanly:
+
+- `b42f0b5`: retain upstream restart dispatch.
+- `32f56dd`: adapt current native frontend APIs.
+- `0ce023b`: retain display settings on restart.
+- `3275052`: pass fixture display encoding in the runtime regression.
+- `61e63d9`: carry detected display encoding.
+- `700d9ba`: Apple core integration and static query registration.
+- `f8362be`: relocatable Mach-O install identities.
+
+Save and configuration paths retain the upstream behavior; this replay adds
+no managed save root or title-specific configuration.
+
 
 # Native display localization
 
@@ -27,14 +75,33 @@ The HD external private-container consumer and additional archive ownership, and
 
 # Shinki adapter package
 
-`crates/shinki-emu-ethornell-rs` is the ShinkiEMU C ABI v3 adapter: package `shinki-emu-ethornell-rs`, library `shinki_emu_ethornell_rs`, plugin id `ethornell-rs`. It exports `shinki_emu_query`; the `diagnostic-bridge` feature is used for the dynamically loaded `shinki_emu_ethornell_rs.dll`. Its ABI and host-side build helper use `Project-Shinkirou/ShinkiEMU@cb8d9dd22d7d0ab129085b324c94d6dc81fa19e3`. The Cargo build script writes the target/profile and license inputs to `core-build.json`; Cargo owns the actual Rust library build.
+`crates/shinki-emu-ethornell-rs` is the ShinkiEMU C ABI v3 adapter: package
+`shinki-emu-ethornell-rs`, library `shinki_emu_ethornell_rs`, plugin id
+`ethornell-rs`. The ABI and build helper are pinned to
+`Project-Shinkirou/ShinkiEMU-CoreKit@58d00070ebe02030de1cde9e3d91abd696201067`.
+The build script records the target and license inputs in `core-build.json`;
+the fork's Cargo workflow builds and tests the adapter.
 
 Core-side changes for embedding are the shared standalone/embedded composition, the offscreen embedded frontend, typed host dialogs, per-runtime font discovery and session-owned audio shutdown in `ethornell-app`, `ethornell-render` and `ethornell-audio`.
 
 The adapter accepts both macOS architectures and the iOS device/simulator triples. Its `rlib` exposes the Rust-path `QUERY` for static registration without an unmangled export; `diagnostic-bridge` enables the dynamic `shinki_emu_query` symbol for the `cdylib`. License inputs stay in `core-build.json`.
 
-The adapter probe requires a direct `system.arc` with a readable `ipl._bp`. It matches the archive filename case-insensitively and does not search child directories. Runtime archive discovery remains recursive.
+On Android ARM64 and x86-64, the product builds a dynamic adapter with the
+host-driven `Embedded` frontend. It uses the same key mapping and game icon
+loader as the other native targets without linking the desktop window backend.
+On activation, `shinki.emu.android_context` v1 binds the host's process JavaVM
+and Application global reference to the core's `ndk-context` before core
+initialization. Kira audio retains CPAL/Oboe and the adapter selects the shared
+NDK C++ runtime independently of the product wrapper.
+
+The adapter probe checks the candidate directory's own `system.arc` for a
+readable `ipl._bp`. The archive name is matched case-insensitively so the
+scanner can reject a library folder and still recognize its child game roots.
+Runtime archive discovery remains recursive.
 
 # License text
 
-`LICENSE-MPL-2.0` is the canonical Mozilla Public License 2.0 text, added to accompany the `MPL-2.0` declaration in the upstream root `[workspace.package]`. Upstream ships no license file.
+The adapter and its first-party engine library dependencies inherit the
+upstream root `[workspace.package]` license declaration, `MPL-2.0`. The fork
+ships the [canonical license text](LICENSE-MPL-2.0), which upstream does not
+include. This does not change the [separate MPEG-1/2 decoder terms](crates/na_mpeg2_decoder/NOTICE.md).

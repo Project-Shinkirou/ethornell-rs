@@ -2,6 +2,16 @@
 
 `ethornell-rs` is a reimplementation of the Ethornell / BURIKO General Interpreter (a.k.a. "BGI") visual novel engine.
 
+## ShinkiEMU core CI
+
+CI tests and builds the locked `shinki-emu-ethornell-rs` adapter with `diagnostic-bridge` for Windows, Linux, macOS (Arm64 and x64), Android (Arm64 and x64), and iOS (Arm64 device, Arm64 and x64 simulators). Android and iOS tests run on the desktop build host; the target core itself is linked for Android API 28 or the appropriate Xcode SDK.
+
+Local builders need Java on the host `PATH` to compile Ruffle's ActionScript library. Linux hosted CI installs OpenJDK 17.
+
+To stage one target, manually dispatch **ShinkiEMU core CI** with a reviewed, Git-tracked attribution JSON and the target triple. Desktop and Android stage standalone inputs; iOS stages an unsigned composition input. The workflow does not allocate a release sequence or upload binaries on a public repository.
+
+Use the tracked [release attribution](.shinki/release-attribution.json) for staging. It records the existing Manager upstream pin and sequence and does not reserve a Git tag.
+
 <table>
   <tr>
     <td width="50%" align="center">
@@ -30,7 +40,7 @@ The runtime detects the native game identifier from the comparison in
 `Tayutama2TV`. For example:
 
 ```sh
-cargo run -p ethornell-cli -- run --game /path/to/sun_flower
+cargo run -p ethornell-cli -- run --game /path/to/game
 ```
 
 `--game` locates the resource archives, loose files, and user data.
@@ -51,29 +61,35 @@ resources embedded in its Windows executable, in that order.
 
 On PC (desktop and headless), display text defaults to **Auto**: at startup
 the engine samples BCS scenario strings once to choose Shift-JIS (`cp932`) or
-GBK (`cp936`). It does not detect each line. Short or inconclusive samples fall
-back to Shift-JIS. Override with
-`--text-encoding gbk` (or `cp932` / `auto`), for example:
+GBK (`cp936`). Short or inconclusive samples fall back to Shift-JIS. Override
+with `--text-encoding gbk` (or `cp932` / `auto`), for example:
 
 ```sh
-ethornell run --game /path/to/game --text-encoding auto
+ethornell run --game /path/to/game --text-encoding gbk
 ```
 
 `ETHORNELL_TEXT_ENCODING=auto|cp932|gbk` is also supported on desktop/headless;
-the command-line choice takes priority. This selects graphics text buffers,
-including dialogue and speaker names. Resource names and BP system strings
-keep their existing Shift-JIS encoding. Auto selects one display code page for
-the session; it does not select a different encoding for each file.
+the command-line choice takes priority. Resource names and BP system strings
+keep their existing Shift-JIS encoding.
 
 Auto detection is compiled only for PC builds. iOS, Android, Web, Vita and
-Switch retain their existing explicit/fixed encoding configuration and do not
-scan scenario resources for encoding detection.
+Switch retain their explicit or fixed encoding settings.
 
+## Claims
+<p align="center">
+  <img src="icon/crysirror.svg" width="160" height="160" alt="CrySirror logo">
+</p>
+
+This project belongs to `CrySirror` [project](https://github.com/xmoezzz/CrySirror), which is a unified engine backend for visual novels and 3D games. 
+
+1. Bug fixes and improvements for the original Ethornell / BURIKO General Interpreter (a.k.a. "BGI") engine is acceptable in this repository. 
+
+2. If you want to support a new platform (e.g. game console), please create an issue or pull request in the `CrySirror` repository instead of this one. 
 
 ## Shinki embedded adaptation
 
-The [`shinki-latest`](https://github.com/Project-Shinkirou/ethornell-rs/tree/shinki-latest)
-branch merges xmoezzz/ethornell-rs `main` at `b5de417e4cff681bd2afb929e22e903d64602456`.
+The `shinki` branch incorporates the Shinki adapter replay onto upstream
+`main` at `3ee43dab43854e2f9c614dd1d26213e17911d877`.
 `crates/shinki-emu-ethornell-rs` (package
 `shinki-emu-ethornell-rs`, library `shinki_emu_ethornell_rs`, plugin id
 `ethornell-rs`) is a thin ABI adapter around the
@@ -85,11 +101,19 @@ not create a window or present.
 The ABI exports `shinki_emu_query`; static registration uses `QUERY`.
 The descriptor and probe share the format identifier `bgi-bp-arc`. This is a
 machine-readable ABI symbol, not a display label with spaces or slashes.
+The probe requires a readable `ipl._bp` in a direct `system.arc` (case
+insensitive); it does not search child directories.
 `diagnostic-bridge` is for dynamically loaded modules. Static builds reuse the
 host tracing subscriber. Startup-only configuration fields are `trace` and
 `fail_on_stub` (advanced) plus the display localization fields; no text/resource
 hooks, live configuration or render-extent control are advertised, and open
 rejects any nonzero requested render extent.
+
+ShinkiEMU's Android ARM64 and x86-64 packages use the dynamic ABI with the
+host-driven frontend. On activation, the Manager supplies its JavaVM and
+Application global reference through `shinki.emu.android_context` v1 before
+core initialization. The product wrapper selects Oboe's shared C++ runtime.
+
 Logical size L is the script's native screen size. Raster R equals L. Output O
 is the host's actual client size and does not resize R. Pointer coordinates
 already refer to the displayed raster; the adapter applies no second host
@@ -114,11 +138,11 @@ and gameplay continues, without acknowledging a successful warp or updating
 actual Host cursor state. Cancellation, stale context, malformed protocol and
 other window/modal operations remain errors.
 
-Dependencies are exact git revisions: `shinki-emu-abi` and the host-side
-`shinki-emu-build` helper from
-`Project-Shinkirou/ShinkiEMU@cb8d9dd22d7d0ab129085b324c94d6dc81fa19e3`
-(C ABI 3), and Kira 0.8.7
-from `Project-Shinkirou/kira@da8668fcd5e543eec2e9ea9871b310276e09fdc5`. The Kira fix
+Dependencies are exact git revisions: `shinki-emu-abi` (C ABI v3) and
+`shinki-emu-build` from
+`Project-Shinkirou/ShinkiEMU-CoreKit@58d00070ebe02030de1cde9e3d91abd696201067`,
+and Kira 0.8.7 from
+`Project-Shinkirou/kira@da8668fcd5e543eec2e9ea9871b310276e09fdc5`. The Kira fix
 is separate from the adapter, based on upstream
 `f46857e121872416fba0d539ff3d59aa99876fb8`, retaining its MIT/Apache-2.0 files.
 It joins the desktop device watcher and adds an explicit gameplay-thread
@@ -126,13 +150,14 @@ decoder owner. Native audio shutdown drops the manager/device first, then
 cancels and joins all registered movie-audio decoders. No joins run in the
 realtime callback and dropping a playback handle still leaves playback alone.
 The root patches CPAL 0.15.3 to
-`Project-Shinkirou/cpal@65ac8a6ac1a635cc26bfc5af331295b052044908` (upstream
+`Project-Shinkirou/cpal@ecfda841a9140d60bbec1630d47ca91f1a77b8f3` (upstream
 `ac6cbb2ba55e61665a35ab88ae136a83380d1354`, original Apache-2.0 license).
 Its WASAPI stream destructor also joins when the Terminate channel is already
 disconnected. Integrating workspaces must repeat this root-level patch because
 Cargo ignores dependency-local patches.
 
-Build from the fork checkout with Rust 1.92 or newer and MSVC build tools:
+Build the Windows adapter from the fork checkout with Rust 1.99 or newer
+and MSVC build tools:
 
 ```sh
 cargo build --manifest-path Cargo.toml --locked --release --target x86_64-pc-windows-msvc -p shinki-emu-ethornell-rs --features diagnostic-bridge
@@ -140,8 +165,7 @@ cargo build --manifest-path Cargo.toml --locked --release --target x86_64-pc-win
 
 `build.rs` writes target/profile, `LICENSE-MPL-2.0` and `MODIFICATIONS.md` into
 `OUT_DIR/core-build.json`. No core Resources are required; archives and optional
-font overrides come from the user's game tree. The embedded adapter currently
-supports Windows x64 MSVC.
+font overrides come from the user's game tree.
 
 For manual acceptance, load `target/x86_64-pc-windows-msvc/release/shinki_emu_ethornell_rs.dll`
 in the integrated Shinki Manager using an authorized game copy and isolated user
@@ -149,9 +173,7 @@ files. Exercise title/menu, dialogue, native save/load, pause/resume and
 close/reopen through the real Manager window. Run acceptance manually, without
 automated input or screenshot drivers.
 
-Upstream's root `[workspace.package]` declares `MPL-2.0`; the pinned tree
-contains no license text, and its crate manifests do not inherit that
-declaration. This adaptation adds the canonical Mozilla Public License 2.0 text
-as `LICENSE-MPL-2.0` to accompany the declared license in source and binary
-distributions. It preserves existing declarations without relicensing and does
-not grant new rights.
+The engine crates linked by the Shinki adapter and the adapter itself inherit
+upstream's workspace `MPL-2.0` declaration. The adapter ships the full
+[Mozilla Public License 2.0 text](LICENSE-MPL-2.0). The MPEG-1/2 decoder has
+separate [license terms and attributions](crates/na_mpeg2_decoder/NOTICE.md).

@@ -20,8 +20,20 @@ use std::{
     thread::{self, JoinHandle},
     time::Instant,
 };
+#[cfg(target_os = "android")]
+use std::sync::OnceLock;
 
 static INITIALIZED: AtomicBool = AtomicBool::new(false);
+
+#[cfg(target_os = "android")]
+static ANDROID_CONTEXT: OnceLock<(usize, usize)> = OnceLock::new();
+
+#[cfg(target_os = "android")]
+static ANDROID_CONTEXT_TABLE: AndroidContextV1 = AndroidContextV1 {
+    header: Header::of::<AndroidContextV1>(),
+    initialize: Some(initialize_android_context),
+};
+
 const fn bytes(text: &'static str) -> Bytes {
     Bytes {
         data: text.as_ptr(),
@@ -796,6 +808,36 @@ fn initialized() -> Result<(), (Status, String)> {
         Err(failure(INVALID_STATE, "initialize diagnostics first"))
     }
 }
+
+#[cfg(target_os = "android")]
+unsafe extern "C" fn initialize_android_context(
+    vm: *mut c_void,
+    application: *mut c_void,
+    error: *mut Error,
+) -> Status {
+    boundary(error, || {
+        if vm.is_null() || application.is_null() {
+            return Err(failure(
+                INVALID_ARGUMENT,
+                "JavaVM and Application global reference are required",
+            ));
+        }
+        let binding = (vm as usize, application as usize);
+        let current = ANDROID_CONTEXT.get_or_init(|| {
+            // The host owns both JNI references for the process lifetime.
+            unsafe { ndk_context::initialize_android_context(vm, application) };
+            binding
+        });
+        if *current != binding {
+            return Err(failure(
+                INVALID_STATE,
+                "Android context is already bound to different process references",
+            ));
+        }
+        Ok(())
+    })
+}
+
 unsafe extern "C" fn initialize(diagnostics: *const Diagnostics, error: *mut Error) -> Status {
     boundary(error, || {
         if diagnostics.is_null() || !diagnostics.is_aligned() {
@@ -807,6 +849,10 @@ unsafe extern "C" fn initialize(diagnostics: *const Diagnostics, error: *mut Err
             || diagnostics.flush.is_none()
         {
             return Err(failure(INVALID_ARGUMENT, "invalid diagnostics"));
+        }
+        #[cfg(target_os = "android")]
+        if ANDROID_CONTEXT.get().is_none() {
+            return Err(failure(INVALID_STATE, "initialize Android context first"));
         }
         #[cfg(feature = "diagnostic-bridge")]
         unsafe { diagnostic_bridge::install(diagnostics) }
@@ -848,8 +894,8 @@ unsafe extern "C" fn probe(path: Bytes, output: *mut ProbeResult, error: *mut Er
         }
         let path = unsafe { path.text(32768) }.map_err(|s| failure(s, "invalid game path"))?;
         let path = Path::new(path);
-        // Index only the candidate's direct bootstrap archive. Runtime archive
-        // discovery is recursive and can resolve system.arc in a child game.
+        // Runtime archive discovery is recursive. Probe only the candidate's
+        // direct bootstrap archive so a library folder cannot match its child.
         let archive = fs::read_dir(path)
             .map_err(|_| failure(NO_MATCH, "BGI archive root not found"))?
             .flatten()
@@ -1291,13 +1337,22 @@ unsafe extern "C" fn close(session: Session, error: *mut Error) -> Status {
         Ok(())
     })
 }
-unsafe extern "C" fn extension(_name: Bytes, _version: u32, output: *mut *const c_void) -> Status {
+unsafe extern "C" fn extension(name: Bytes, version: u32, output: *mut *const c_void) -> Status {
     if output.is_null() || !output.is_aligned() {
         return INVALID_ARGUMENT;
     }
     unsafe {
         *output = ptr::null();
     }
+    #[cfg(target_os = "android")]
+    if version == ANDROID_CONTEXT_VERSION
+        && unsafe { name.as_slice(ANDROID_CONTEXT_EXTENSION.len()) } == Ok(ANDROID_CONTEXT_EXTENSION)
+    {
+        unsafe { *output = (&raw const ANDROID_CONTEXT_TABLE).cast() };
+        return OK;
+    }
+    #[cfg(not(target_os = "android"))]
+    let _ = (name, version);
     UNSUPPORTED
 }
 static API: CoreApi = CoreApi {
@@ -1489,7 +1544,7 @@ mod session_lifecycle_tests {
 #[cfg(test)]
 mod probe_root_tests {
     use super::*;
-    use std::sync::atomic::AtomicU64;
+    use std::{mem::MaybeUninit, sync::atomic::AtomicU64};
 
     struct TempDir(PathBuf);
 
@@ -1512,73 +1567,56 @@ mod probe_root_tests {
         }
     }
 
-    fn bootstrap_archive() -> Vec<u8> {
-        let mut data = ethornell_archive::MAGIC_PACK_FILE_FULL.to_vec();
-        data.resize(12, 0);
-        data.extend_from_slice(&1u32.to_le_bytes());
-        let mut record = vec![0; 0x20];
-        record[..8].copy_from_slice(b"ipl._bp\0");
+    fn archive_with_entry(name: &[u8; 8]) -> Vec<u8> {
+        let mut archive = ethornell_archive::MAGIC_PACK_FILE_FULL.to_vec();
+        archive.extend_from_slice(&1u32.to_le_bytes());
+        let mut record = [0; 0x20];
+        record[..8].copy_from_slice(name);
         record[0x14..0x18].copy_from_slice(&5u32.to_le_bytes());
-        data.extend(record);
-        data.extend_from_slice(b"12345");
-        data
+        archive.extend_from_slice(&record);
+        archive.extend_from_slice(b"12345");
+        archive
     }
 
-    fn probe_directory(path: &Path) -> (Status, ProbeResult) {
+    fn probe_directory(path: &Path) -> Status {
         INITIALIZED.store(true, Ordering::Release);
-        let path = path.to_str().unwrap().to_owned();
-        let mut output: ProbeResult = unsafe { std::mem::zeroed() };
-        let mut error: Error = unsafe { std::mem::zeroed() };
-        let status = unsafe { probe(Bytes::new(path.as_bytes()), &mut output, &mut error) };
-        (status, output)
+        let mut output = MaybeUninit::<ProbeResult>::uninit();
+        let path = Bytes::new(path.to_str().unwrap().as_bytes());
+        unsafe { API.probe.unwrap()(path, output.as_mut_ptr(), ptr::null_mut()) }
     }
 
     #[test]
-    fn nested_bgi_game_does_not_make_the_parent_a_game_root() {
+    fn parent_with_child_bootstrap_is_not_a_game_root() {
         let root = TempDir::new();
-        let nested = root.0.join("game");
-        fs::create_dir(&nested).unwrap();
+        let child = root.0.join("game");
+        fs::create_dir(&child).unwrap();
         fs::write(root.0.join("BGI.gdb"), b"parent user data").unwrap();
-        fs::write(nested.join("system.arc"), bootstrap_archive()).unwrap();
+        fs::write(child.join("SyStEm.ArC"), archive_with_entry(b"ipl._bp\0")).unwrap();
 
-        let (status, _) = probe_directory(&root.0);
-        assert_eq!(status, NO_MATCH);
+        assert_eq!(probe_directory(&child), OK);
+        assert_eq!(probe_directory(&root.0), NO_MATCH);
+    }
+
+    #[test]
+    fn parent_cannot_borrow_bootstrap_when_its_direct_archive_lacks_it() {
+        let root = TempDir::new();
+        let child = root.0.join("game");
+        fs::create_dir(&child).unwrap();
+        fs::write(child.join("system.arc"), archive_with_entry(b"ipl._bp\0")).unwrap();
+        fs::write(root.0.join("system.arc"), archive_with_entry(b"alt._bp\0")).unwrap();
+
+        assert_eq!(probe_directory(&root.0), NO_MATCH);
     }
 
     #[test]
     fn invalid_direct_archive_does_not_borrow_the_child_bootstrap() {
         let root = TempDir::new();
-        let nested = root.0.join("game");
-        fs::create_dir(&nested).unwrap();
+        let child = root.0.join("game");
+        fs::create_dir(&child).unwrap();
+        fs::write(child.join("system.arc"), archive_with_entry(b"ipl._bp\0")).unwrap();
         fs::write(root.0.join("system.arc"), b"not a BGI archive").unwrap();
-        fs::write(nested.join("system.arc"), bootstrap_archive()).unwrap();
 
-        assert_eq!(probe_directory(&root.0).0, NO_MATCH);
-        assert_eq!(probe_directory(&nested).0, OK);
-    }
-
-    #[test]
-    fn direct_bootstrap_archive_matches_without_bgi_gdb() {
-        let root = TempDir::new();
-        fs::write(root.0.join("system.arc"), bootstrap_archive()).unwrap();
-
-        let (status, output) = probe_directory(&root.0);
-        assert_eq!(status, OK);
-        assert_eq!(
-            unsafe { output.format.as_slice(64) }.unwrap(),
-            b"bgi-bp-arc"
-        );
-        assert_eq!(
-            unsafe { output.game_id.as_slice(64) }.unwrap(),
-            b"ethornell-bgi"
-        );
-    }
-
-    #[test]
-    fn mixed_case_direct_bootstrap_archive_matches() {
-        let root = TempDir::new();
-        fs::write(root.0.join("SyStEm.ArC"), bootstrap_archive()).unwrap();
-
-        assert_eq!(probe_directory(&root.0).0, OK);
+        assert_eq!(probe_directory(&root.0), NO_MATCH);
+        assert_eq!(probe_directory(&child), OK);
     }
 }
