@@ -1,11 +1,8 @@
-name: Release
+name: Upstream release
 
 on:
   push:
-    branches: ['**']
     tags: ['v*']
-  pull_request:
-    branches: [main]
 
 permissions:
   contents: read
@@ -279,52 +276,8 @@ jobs:
           path: dist/ethornell-windows-x86_64.zip
           if-no-files-found: error
 
-  rolling:
-    name: Publish rolling prerelease
-    # Only main replaces the public pre-release; other branches just build.
-    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
-    needs: [linux, freebsd, macos, windows, android, ios, web, vita, switch]
-    runs-on: ubuntu-latest
-    permissions:
-      contents: write
-    concurrency:
-      group: ethornell-rolling-release
-      cancel-in-progress: true
-    steps:
-      - uses: actions/download-artifact@v4
-        with:
-          path: dist
-          merge-multiple: true
-      - name: Publish rolling prerelease
-        env:
-          GH_TOKEN: ${{ github.token }}
-          GH_REPO: ${{ github.repository }}
-        run: |
-          set -euo pipefail
-          files=(dist/ethornell-linux-{x86_64,aarch64}.tar.gz
-                 dist/ethornell-freebsd-x86_64.tar.gz
-                 dist/ethornell-macos-universal.{zip,tar.gz}
-                 dist/ethornell-windows-x86_64.zip
-                 dist/ethornell-android.apk
-                 dist/ethornell-ios-unsigned.ipa
-                 dist/ethornell-web.zip
-                 dist/ethornell-psvita.vpk
-                 dist/ethornell-switch.nro)
-          for file in "${files[@]}"; do test -f "$file"; done
-
-          if gh release view pre-release >/dev/null 2>&1; then
-            gh release delete pre-release --cleanup-tag --yes
-          fi
-
-          gh release create pre-release "${files[@]}" \
-            --prerelease \
-            --target "$GITHUB_SHA" \
-            --title "ethornell rolling (${GITHUB_SHA::7})" \
-            --notes "Rolling build from commit $GITHUB_SHA."
-
   release:
     name: Publish versioned release
-    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
     needs: [linux, freebsd, macos, windows, android, ios, web, vita, switch]
     runs-on: ubuntu-latest
     permissions:
