@@ -2,7 +2,7 @@ name: Upstream release
 
 on:
   push:
-    tags: ['v*']
+    tags: ['v*', '!*-shinki-*']
 
 permissions:
   contents: read
