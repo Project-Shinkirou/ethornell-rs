@@ -21,3 +21,35 @@ corresponding upstream notices are in FFmpeg's `libavcodec` sources:
   Copyright (C) 2012 Ronald S. Bultje.
 
 Upstream reference: https://github.com/FFmpeg/FFmpeg/tree/n7.1.1/libavcodec
+
+## Corresponding source and Linux x86-64 relinking
+
+The standalone Ethornell core links this decoder into its shared library.
+The corresponding source, including the rest of the core and its locked
+build inputs, is in the [Ethornell producer repository](https://github.com/Project-Shinkirou/ethornell-rs)
+at the Producer commit linked from the release and recorded as
+`identity.adapter.commit` in the package's `core.json`. Check out that exact
+commit and make your decoder changes under `crates/na_mpeg2_decoder`.
+You may modify the core for your own use and reverse engineer it to debug
+those modifications under LGPL 2.1, section 6.
+
+On Linux x86-64, use the Rust toolchain pinned in `rust-toolchain.toml`,
+a C toolchain, CMake, Java, `pkg-config`, and the ALSA, Wayland, and
+xkbcommon development packages. From the checkout root, run:
+
+```sh
+build_dir=$(mktemp -d)
+mkdir "$build_dir/tmp"
+export CARGO_TARGET_DIR="$build_dir/target"
+export SHINKI_EMU_WORK_ROOT="$build_dir/native"
+export TMPDIR="$build_dir/tmp"
+cargo build --manifest-path crates/shinki-emu-ethornell-rs/Cargo.toml \
+  --locked --release --lib -p shinki-emu-ethornell-rs \
+  --no-default-features --features diagnostic-bridge \
+  --target x86_64-unknown-linux-gnu
+```
+
+The rebuilt core is at
+`$CARGO_TARGET_DIR/x86_64-unknown-linux-gnu/release/libshinki_emu_ethornell_rs.so`.
+Keep it separate from the original release ZIP, whose manifest and receipt
+hashes identify the original bytes.
