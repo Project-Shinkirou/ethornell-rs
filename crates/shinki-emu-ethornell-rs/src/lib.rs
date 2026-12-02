@@ -1344,6 +1344,13 @@ unsafe extern "C" fn extension(name: Bytes, version: u32, output: *mut *const c_
     unsafe {
         *output = ptr::null();
     }
+    if version == PATCH_TRANSFORM_VERSION
+        && unsafe { name.as_slice(PATCH_TRANSFORM_EXTENSION.len()) }
+            == Ok(PATCH_TRANSFORM_EXTENSION)
+    {
+        unsafe { *output = (&raw const patch_transform::TABLE).cast() };
+        return OK;
+    }
     #[cfg(target_os = "android")]
     if version == ANDROID_CONTEXT_VERSION
         && unsafe { name.as_slice(ANDROID_CONTEXT_EXTENSION.len()) } == Ok(ANDROID_CONTEXT_EXTENSION)
@@ -1355,6 +1362,8 @@ unsafe extern "C" fn extension(name: Bytes, version: u32, output: *mut *const c_
     let _ = (name, version);
     UNSUPPORTED
 }
+mod patch_transform;
+
 static API: CoreApi = CoreApi {
     header: Header::of::<CoreApi>(),
     initialize: Some(initialize),
