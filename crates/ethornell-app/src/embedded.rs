@@ -280,6 +280,10 @@ impl Embedded {
             return Err(EthornellError::Other("native frame exceeds host surface limits".into()));
         }
         let framebuffer = &self.presenter.frame(api).framebuffer;
+        if let Some(error) = snapshot::take_raster_error() {
+            return Err(EthornellError::Other(error));
+        }
+        api.presentation_state = api.engine_time_ms.min(i32::MAX as u64) as i32;
         Ok(Some(Frame {
             width: framebuffer.width,
             height: framebuffer.height,
