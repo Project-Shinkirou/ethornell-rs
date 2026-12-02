@@ -59,21 +59,38 @@ including the Android and iOS apps and the console ports.
 The window uses the game's icon from `icon.png`, an `.ico` file, or the icon
 resources embedded in its Windows executable, in that order.
 
-On PC (desktop and headless), display text defaults to **Auto**: at startup
-the engine samples BCS scenario strings once to choose Shift-JIS (`cp932`) or
-GBK (`cp936`). Short or inconclusive samples fall back to Shift-JIS. Override
-with `--text-encoding gbk` (or `cp932` / `auto`), for example:
+## Game configuration
 
-```sh
-ethornell run --game /path/to/game --text-encoding gbk
+An optional `config.toml` sits beside the game's ARC files. For a translation
+with GBK scenario strings and CP932 system files, use:
+
+```toml
+[game]
+system_nls = "sjis"
+nls = "gbk"
 ```
 
-`ETHORNELL_TEXT_ENCODING=auto|cp932|gbk` is also supported on desktop/headless;
-the command-line choice takes priority. Resource names and BP system strings
-keep their existing Shift-JIS encoding.
+- `system_nls` is the default code page for system script strings and archive
+  entry names. It defaults to `sjis` (CP932).
+- `nls` is the code page for the BCS string pool. It inherits `system_nls` when
+  omitted. A game with scripts in different encodings can override it for
+  individual BCS resources under `[game.script_nls]`.
 
-Auto detection is compiled only for PC builds. iOS, Android, Web, Vita and
-Switch retain their explicit or fixed encoding settings.
+For example, `"side-story" = "sjis"` in that table selects CP932 for the
+archive entry named `side-story`. Use the full resource name as stored in the
+archive, including its extension if present. Names are ASCII case-insensitive.
+
+All settings accept `sjis`, `gbk`, and `utf8`. On Android and iOS, the launcher's
+GBK preference supplies a per-game fallback when `nls` is omitted. A value in
+`config.toml` takes precedence. See [ADR 0009](src/adr/0009-game-text-encodings.md)
+for details.
+
+When an executable cannot identify the native API set, the engine can use
+BP scripts to select one. After a successful VM startup, the engine saves
+the result as `api-profile-<fingerprint>.toml` in the writable user data
+directory. The filename identifies the analyzed BP scripts and the analysis
+revision. The file contains the selected `api-set` ID. See
+[ADR 0010](src/adr/0010-bp-api-set-detection-cache.md) for platform paths.
 
 ## Claims
 <p align="center">
