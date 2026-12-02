@@ -18,6 +18,7 @@ diagnostic-bridge = ["shinki-emu-abi/diagnostic-bridge"]
 [dependencies]
 shinki-emu-abi = { git = "https://github.com/Project-Shinkirou/ShinkiEMU-CoreKit", rev = "ed344e07b3e4a29cbaca168a135050327300060a" }
 ethornell-archive = { path = "../ethornell-archive" }
+ethornell-script = { path = "../ethornell-script" }
 tracing.workspace = true
 
 [target.'cfg(not(target_os = "android"))'.dependencies]

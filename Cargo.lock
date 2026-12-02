@@ -5729,6 +5729,7 @@ version = "0.1.0"
 dependencies = [
  "ethornell-app",
  "ethornell-archive",
+ "ethornell-script",
  "ndk-context",
  "oboe",
  "shinki-emu-abi",
