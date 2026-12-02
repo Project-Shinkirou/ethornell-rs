@@ -235,6 +235,7 @@ impl Embedded {
                     "ArrowLeft" => Some(KeyCode::ArrowLeft), "ArrowRight" => Some(KeyCode::ArrowRight),
                     "ArrowUp" => Some(KeyCode::ArrowUp), "ArrowDown" => Some(KeyCode::ArrowDown),
                     "Enter" => Some(KeyCode::Enter), "NumpadEnter" => Some(KeyCode::NumpadEnter),
+                    "ControlLeft" => Some(KeyCode::ControlLeft), "ControlRight" => Some(KeyCode::ControlRight),
                     "Space" => Some(KeyCode::Space), "Backspace" => Some(KeyCode::Backspace),
                     "Delete" => Some(KeyCode::Delete), "Home" => Some(KeyCode::Home), "End" => Some(KeyCode::End),
                     _ => None,
