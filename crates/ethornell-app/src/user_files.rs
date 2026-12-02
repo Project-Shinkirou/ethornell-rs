@@ -3,6 +3,31 @@ use std::path::{Path, PathBuf};
 
 use super::find_runtime_resource;
 
+/// Reads through immutable archive indices only. Native composite members
+/// contain install-relative paths, not just basenames; virtual resource roots
+/// select the same held archive descriptors and never authorize loose host IO.
+pub(crate) fn indexed_archive_entry(
+    manager: &ResourceManager,
+    archive: &str,
+    entry: &str,
+) -> Option<ethornell_archive::ResourceEntry> {
+    if named_archive(archive) { return find_runtime_resource(manager, archive, entry); }
+    let normalized = archive.replace('\\', "/");
+    let relative = normalized.strip_prefix("bgi-resource/").unwrap_or(&normalized);
+    if relative.is_empty() || relative.split('/').any(|part| {
+        part.is_empty() || matches!(part, "." | "..") || part.contains([':', '\0'])
+    }) || relative.starts_with("bgi-user/") { return None; }
+    if normalized.starts_with("bgi-resource/") && named_archive(relative) {
+        return find_runtime_resource(manager, relative, entry);
+    }
+    let index = manager.archives().archives.iter().find(|index| {
+        index.path.strip_prefix(&manager.archives().root).is_ok_and(|path| {
+            path.to_string_lossy().replace('\\', "/").eq_ignore_ascii_case(relative)
+        })
+    })?;
+    manager.find_in_archive_path(&index.path, entry)
+}
+
 pub(crate) fn authorized_archive_arg(archive: &str) -> bool {
     let normalized = archive.replace('\\', "/");
     is_empty_archive_arg(archive)
@@ -39,6 +64,63 @@ pub(crate) fn game_root_path(manager: &ResourceManager) -> PathBuf {
     std::env::current_dir()
         .map(|cwd| cwd.join(root))
         .unwrap_or_else(|_| root.to_path_buf())
+}
+
+/// Native archive discovery is a read of the install tree, while ordinary
+/// save-file enumeration retains the private-user root. Explicit capability
+/// roots are authoritative; FilePolicy still validates every path component.
+pub(crate) fn native_enumeration_pattern(pattern: &str) -> String {
+    let normalized = pattern.replace('\\', "/");
+    if !normalized.starts_with("bgi-")
+        && Path::new(&normalized)
+            .extension()
+            .and_then(|ext| ext.to_str())
+            .is_some_and(|ext| ext.eq_ignore_ascii_case("arc"))
+    {
+        format!("bgi-resource/{normalized}")
+    } else {
+        normalized
+    }
+}
+
+/// Sys81:39 consumes an already indexed archive directory, not loose files
+/// or an arbitrary path to reopen. Preserve original member spelling/order.
+pub(crate) fn archive_directory_names(
+    manager: &ResourceManager,
+    native_root: &Path,
+    archive: &str,
+) -> Option<Vec<String>> {
+    let normalized = archive.replace('\\', "/");
+    let path = if let Some(relative) = normalized.strip_prefix("bgi-resource/") {
+        PathBuf::from(relative)
+    } else {
+        normalize_runtime_native_path(native_root, archive)
+    };
+    let relative = if path.is_absolute() {
+        path.strip_prefix(native_root).ok()?
+    } else {
+        path.as_path()
+    };
+    let parts = relative.components().filter_map(|part| match part {
+        std::path::Component::CurDir => None,
+        other => Some(other),
+    }).collect::<Vec<_>>();
+    if parts.is_empty() || parts.iter().any(|part| {
+        !matches!(part, std::path::Component::Normal(name) if !name.to_string_lossy().contains([':', '\0']))
+    }) {
+        return None;
+    }
+    let name = parts.iter().map(|part| part.as_os_str().to_string_lossy()).collect::<Vec<_>>().join("/");
+    let index = manager.archives().archives.iter().find(|index| {
+        if parts.len() == 1 {
+            index.path.file_name().is_some_and(|leaf| leaf.to_string_lossy().eq_ignore_ascii_case(&name))
+        } else {
+            index.path.strip_prefix(&manager.archives().root).is_ok_and(|relative| {
+                relative.to_string_lossy().replace('\\', "/").eq_ignore_ascii_case(&name)
+            })
+        }
+    })?;
+    Some(index.entries.iter().map(|entry| entry.name.clone()).collect())
 }
 
 pub(crate) fn script_game_root(native_root: &Path) -> String {
@@ -268,7 +350,7 @@ pub(crate) fn runtime_file_exists_from_root(
         let Some(name) = scoped_name(archive, file) else {
             return false;
         };
-        if policy.metadata(&name).is_some_and(|m| m.is_file()) {
+        if policy.user_metadata(&name).is_some_and(|m| m.is_file()) {
             return true;
         }
         if name.replace('\\', "/").starts_with("bgi-") {
@@ -346,7 +428,9 @@ pub(crate) fn read_runtime_bytes(
             let entry = find_runtime_resource(manager, archive, file)?;
             return manager.read_by_entry_decoded(&entry).ok();
         }
-        let file = scoped_name(archive, file)?;
+        // Native file reads share the user-data aliases used by writes,
+        // existence and size queries. Original installed saves stay separate.
+        let file = super::file_policy::user_data_alias(&scoped_name(archive, file)?);
         let file = file.as_str();
         match policy.read_loose(file) {
             Ok(bytes) => return Some(bytes),
@@ -380,6 +464,105 @@ pub(crate) fn read_runtime_bytes(
     }
     let entry = find_runtime_resource(manager, archive, file)?;
     manager.read_by_entry_decoded(&entry).ok()
+}
+
+/// Open a movie resource for playback. Uncompressed MP4 containers are backed
+/// directly by an authorized archive slice or open file descriptor so large
+/// videos are streamed on demand instead of copied whole into heap RAM.
+pub(crate) fn read_runtime_movie_bytes(
+    manager: &ResourceManager,
+    archive: &str,
+    file: &str,
+) -> Option<super::MovieBytes> {
+    if super::mp4_movie::Mp4MovieDecoder::supports_resource(file) {
+        if let Some(policy) = super::file_policy::active() {
+            if !authorized_archive_arg(archive) {
+                return None;
+            }
+            if named_archive(archive) {
+                let entry = find_runtime_resource(manager, archive, file)?;
+                if let Ok(Some(slice)) = manager.open_raw_slice_by_entry(&entry) {
+                    let movie = super::MovieBytes::ArchiveSlice(slice);
+                    if movie.probe_mp4() {
+                        return Some(movie);
+                    }
+                }
+                return manager
+                    .read_by_entry_decoded(&entry)
+                    .ok()
+                    .map(super::MovieBytes::from_vec);
+            }
+            // Fall through to policy-authorized read for loose/aliased files,
+            // trying streaming archive slice when no loose file matches.
+            let scoped = super::file_policy::user_data_alias(&scoped_name(archive, file)?);
+            let scoped_str = scoped.as_str();
+            match policy.read_loose(scoped_str) {
+                Ok(bytes) => return Some(super::MovieBytes::from_vec(bytes)),
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                Err(_) => return None,
+            }
+            if scoped_str.replace('\\', "/").starts_with("bgi-user/")
+                || scoped_str.replace('\\', "/").starts_with("bgi-resource/")
+            {
+                return None;
+            }
+            if let Some(container) = authorized_container_name(manager, scoped_str) {
+                return policy
+                    .read_resource(&container, 256 * 1024 * 1024)
+                    .ok()
+                    .map(super::MovieBytes::from_vec);
+            }
+            let entry = find_runtime_resource(manager, archive, file)?;
+            if entry.packed_size > 256 * 1024 * 1024
+                || entry.unpacked_size.unwrap_or(0) > 256 * 1024 * 1024
+            {
+                return None;
+            }
+            if let Ok(Some(slice)) = manager.open_raw_slice_by_entry(&entry) {
+                let movie = super::MovieBytes::ArchiveSlice(slice);
+                if movie.probe_mp4() {
+                    return Some(movie);
+                }
+            }
+            return manager
+                .read_by_entry_decoded(&entry)
+                .ok()
+                .filter(|b| b.len() <= 256 * 1024 * 1024)
+                .map(super::MovieBytes::from_vec);
+        }
+
+        if let Some(path) = find_runtime_file(manager, archive, file) {
+            #[cfg(not(target_arch = "wasm32"))]
+            if let Ok(open_file) = std::fs::File::open(&path)
+                && let Ok(meta) = open_file.metadata()
+                && meta.is_file()
+            {
+                // The .mp4 extension already selects the container decoder.
+                // Preserve loose-file priority even if probing would fail.
+                return Some(super::MovieBytes::LooseFile {
+                    file: std::sync::Arc::new(std::sync::Mutex::new(open_file)),
+                    len: meta.len(),
+                });
+            }
+            if let Ok(bytes) = std::fs::read(path) {
+                return Some(super::MovieBytes::from_vec(bytes));
+            }
+        }
+        if let Some(entry) = find_runtime_resource(manager, archive, file) {
+            if let Ok(Some(slice)) = manager.open_raw_slice_by_entry(&entry) {
+                let movie = super::MovieBytes::ArchiveSlice(slice);
+                if movie.probe_mp4() {
+                    return Some(movie);
+                }
+            }
+            return manager
+                .read_by_entry_decoded(&entry)
+                .ok()
+                .map(super::MovieBytes::from_vec);
+        }
+        return None;
+    }
+    read_runtime_bytes(manager, archive, file).map(super::MovieBytes::from_vec)
 }
 
 pub(crate) fn authorized_container_name(manager: &ResourceManager, file: &str) -> Option<String> {
@@ -612,6 +795,43 @@ mod tests {
         let manager = ResourceManager::open_game(&root).unwrap();
         assert_eq!(read_runtime_bytes(&manager, "", ""), None);
         let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    #[cfg(not(target_arch = "wasm32"))]
+    fn mp4_loose_file_takes_priority_over_archive_entry() {
+        use crate::MovieBytes;
+
+        let root = temporary_root("movie-source-priority");
+        let movie_name = "opening.mp4";
+        let archived = b"\0\0\0\x08free\0\0\0\x10ftypisom\0\0\0\0";
+        let mut archive = b"BURIKO ARC20".to_vec();
+        archive.extend_from_slice(&1u32.to_le_bytes());
+        let mut name = [0; 0x60];
+        name[..movie_name.len()].copy_from_slice(movie_name.as_bytes());
+        archive.extend_from_slice(&name);
+        archive.extend_from_slice(&0u32.to_le_bytes());
+        archive.extend_from_slice(&(archived.len() as u32).to_le_bytes());
+        archive.extend_from_slice(&[0; 24]);
+        archive.extend_from_slice(archived);
+        std::fs::write(root.join("data01000.arc"), archive).unwrap();
+        let manager = ResourceManager::open_game(&root).unwrap();
+
+        let loose_path = root.join(movie_name);
+        // Even if content probing fails, the loose file still owns this name.
+        std::fs::write(&loose_path, b"loose file without an MP4 signature").unwrap();
+        let loose = read_runtime_movie_bytes(&manager, "", movie_name).unwrap();
+        assert!(matches!(loose, MovieBytes::LooseFile { .. }));
+        assert!(!loose.probe_mp4());
+        drop(loose);
+        std::fs::remove_file(&loose_path).unwrap();
+
+        let source = read_runtime_movie_bytes(&manager, "", movie_name).unwrap();
+        assert!(matches!(source, MovieBytes::ArchiveSlice(_)));
+        assert_eq!(source.read_all_bytes().as_deref(), Some(archived.as_slice()));
+        drop(source);
+        drop(manager);
+        std::fs::remove_dir_all(root).unwrap();
     }
 
     #[test]

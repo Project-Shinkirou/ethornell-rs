@@ -40,6 +40,8 @@ pub(crate) struct RuntimeTextStyle {
     pub(crate) packed_rgb: Option<u32>,
     pub(crate) bold: bool,
     pub(crate) italic: bool,
+    pub(crate) font_size: Option<i32>,
+    pub(crate) width_power: u8,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -58,6 +60,7 @@ pub(crate) struct RuntimeLinkSpan {
     /// Raw message text between the tags (markup included), cut to the
     /// target's 95-byte record limit.
     pub(crate) text: String,
+    pub(crate) encoding: Option<&'static encoding_rs::Encoding>,
 }
 
 /// Side-band records `sub_435290` appends to the glyph chain without drawing
@@ -85,6 +88,8 @@ pub(crate) struct ParsedMessageMarkup {
     pub(crate) style_spans: Vec<RuntimeTextStyleSpan>,
     pub(crate) link_spans: Vec<RuntimeLinkSpan>,
     pub(crate) timeline: Vec<RuntimeTimelineMark>,
+    /// (character boundary, set rather than maximize, font height).
+    pub(crate) line_metrics: Vec<(usize,bool,i32)>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -442,8 +447,8 @@ pub(crate) fn parse_message_markup_styled(text: &str) -> ParsedMessageMarkup {
 /// Target tag names in `sub_435290` comparison order. Index 0 is compared
 /// exactly; the rest are prefix matches, so `ruby` precedes `r` and `cr`
 /// precedes `c`.
-const TARGET_TAGS: [&str; 15] = [
-    "/", "b", "/b", "i", "/i", "ruby", "r", "/r", "cr", "c", "/c", "l", "/l", "t", "ev",
+const TARGET_TAGS: [&str; 20] = [
+    "/", "b", "/b", "i", "/i", "ruby", "r", "/r", "cr", "c", "/c", "l", "/l", "t", "ev", "2x", "/2x", "fs", "/fs", "mxfs",
 ];
 
 /// `sub_437E40` keeps at most sixteen 128-byte records, each holding a text
@@ -489,14 +494,17 @@ fn leading_number(text: &str) -> Option<i32> {
     })
 }
 
-fn truncate_to_target_bytes(text: &str, max_bytes: usize) -> String {
+fn truncate_to_target_bytes(
+    text: &str,
+    max_bytes: usize,
+    encoding: &'static encoding_rs::Encoding,
+) -> String {
     let mut bytes = 0usize;
     let mut out = String::new();
     for ch in text.chars() {
-        let width = encoding_rs::SHIFT_JIS
-            .encode(ch.encode_utf8(&mut [0; 4]))
-            .0
-            .len();
+        let mut buffer = [0; 4];
+        let (encoded, _, errors) = encoding.encode(ch.encode_utf8(&mut buffer));
+        let width = if errors { 1 } else { encoded.len() };
         if bytes + width > max_bytes {
             break;
         }
@@ -527,12 +535,30 @@ pub(crate) fn parse_message_markup_with(
     registry: &mut RubyRegistry,
     link_color: Option<u32>,
 ) -> ParsedMessageMarkup {
+    parse_message_markup_with_version(text,registry,link_color,false)
+}
+
+pub(crate) fn parse_message_markup_with_version(text:&str,registry:&mut RubyRegistry,link_color:Option<u32>,modern:bool)->ParsedMessageMarkup {
+    parse_message_markup_for_encoding(text, registry, link_color, modern, None)
+}
+
+pub(crate) fn parse_message_markup_for_encoding(
+    text: &str,
+    registry: &mut RubyRegistry,
+    link_color: Option<u32>,
+    modern: bool,
+    encoding: Option<&'static encoding_rs::Encoding>,
+) -> ParsedMessageMarkup {
     let mut parser = MarkupParser::new(text);
+    parser.modern = modern;
+    parser.encoding = encoding;
     parser.run(registry, link_color);
     parser.finish()
 }
 
 struct MarkupParser<'t> {
+    modern:bool,
+    encoding: Option<&'static encoding_rs::Encoding>,
     text: &'t str,
     chars: Vec<char>,
     byte_offsets: Vec<usize>,
@@ -541,6 +567,7 @@ struct MarkupParser<'t> {
     style: RuntimeTextStyle,
     /// Shared by `<c>` and `<l>` (target `v158`/`v167`).
     color_stack: Vec<Option<u32>>,
+    font_size_stack: Vec<Option<i32>>,
     open_ruby: Option<OpenRuby>,
     open_link: Option<OpenLink>,
     ruby_skip_until: usize,
@@ -553,6 +580,8 @@ impl<'t> MarkupParser<'t> {
         let mut byte_offsets = text.char_indices().map(|(at, _)| at).collect::<Vec<_>>();
         byte_offsets.push(text.len());
         Self {
+            modern:false,
+            encoding: None,
             text,
             chars: text.chars().collect(),
             byte_offsets,
@@ -560,6 +589,7 @@ impl<'t> MarkupParser<'t> {
             out_chars: 0,
             style: RuntimeTextStyle::default(),
             color_stack: Vec::new(),
+            font_size_stack: Vec::new(),
             open_ruby: None,
             open_link: None,
             ruby_skip_until: 0,
@@ -688,12 +718,35 @@ impl<'t> MarkupParser<'t> {
         let Some((command, argument)) = target_markup_command(tag) else {
             return;
         };
+        if !self.modern&&matches!(command,"2x"|"/2x"|"fs"|"/fs"|"mxfs") {return}
         match command {
             "/" => self.escaped = true,
             "b" => self.style.bold = true,
             "/b" => self.style.bold = false,
             "i" => self.style.italic = true,
             "/i" => self.style.italic = false,
+            "2x" => {
+                self.style.width_power=self.style.width_power.saturating_add(1).min(6);
+                self.style.bold=true;
+            }
+            "/2x" if self.style.width_power>0=>{
+                self.style.width_power-=1;self.style.bold=false;
+            }
+            "fs"=>{
+                if let Some(size)=leading_number(argument).filter(|n|(4..=200).contains(n)) {
+                    self.font_size_stack.push(self.style.font_size);
+                    self.style.font_size=Some(size);
+                    self.parsed.line_metrics.push((self.out_chars,false,size));
+                }
+            }
+            "/fs"=>{
+                if let Some(previous)=self.font_size_stack.pop() {self.style.font_size=previous;}
+            }
+            "mxfs"=>{
+                if let Some(size)=leading_number(argument).filter(|n|(4..=200).contains(n)) {
+                    self.parsed.line_metrics.push((self.out_chars,true,size));
+                }
+            }
             "ruby" => {
                 // `<ruby base,reading>`: both halves come from the lower-cased
                 // tag. A tag without a comma registers nothing.
@@ -756,7 +809,10 @@ impl<'t> MarkupParser<'t> {
                         self.parsed.link_spans.push(RuntimeLinkSpan {
                             start_char: link.start_char,
                             end_char: self.out_chars,
-                            text: truncate_to_target_bytes(raw, LINK_TEXT_MAX_BYTES),
+                            text: truncate_to_target_bytes(
+                                raw, LINK_TEXT_MAX_BYTES, self.encoding.unwrap_or(encoding_rs::SHIFT_JIS),
+                            ),
+                            encoding: self.encoding,
                         });
                     }
                     if let Some(previous) = self.color_stack.pop() {
@@ -1045,6 +1101,19 @@ mod tests {
     }
 
     #[test]
+    fn link_fragments_count_bytes_in_the_message_code_page() {
+        let text = format!("<l>{}</l>", "简".repeat(60));
+        for (encoding, expected) in [(encoding_rs::GBK, 47), (encoding_rs::UTF_8, 31)] {
+            let parsed = super::parse_message_markup_for_encoding(
+                &text, &mut RubyRegistry::default(), None, true, Some(encoding),
+            );
+            assert_eq!(parsed.text.chars().count(), 60);
+            assert_eq!(parsed.link_spans[0].text, "简".repeat(expected));
+            assert_eq!(parsed.link_spans[0].encoding, Some(encoding));
+        }
+    }
+
+    #[test]
     fn link_tags_record_a_fragment_and_share_the_colour_stack() {
         let mut registry = RubyRegistry::default();
         let parsed = parse_message_markup_with(
@@ -1059,6 +1128,7 @@ mod tests {
                 start_char: 1,
                 end_char: 3,
                 text: "b<b>c</b>".to_string(),
+                encoding: None,
             }]
         );
         let color_at = |index: usize| {

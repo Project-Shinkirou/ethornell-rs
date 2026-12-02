@@ -3,7 +3,7 @@ use shinki_emu_abi::*;
 use ethornell_app::embedded::{
     Embedded, FRAME_INTERVAL, Frame, HostWindow, Input, WindowCommand, WindowError, WindowFeedback,
 };
-use ethornell_app::localization::{DisplayConfiguration, DisplayEncoding};
+use ethornell_app::{TextEncoding, localization::DisplayConfiguration};
 use std::{
     cell::RefCell,
     ffi::c_void,
@@ -91,11 +91,13 @@ const fn boolean(id: &'static str, label: &'static str, description: &'static st
         )
     }
 }
-struct EncodingChoices([Bytes; 2]);
+struct EncodingChoices([Bytes; 4]);
 unsafe impl Sync for EncodingChoices {}
-static ENCODINGS: EncodingChoices = EncodingChoices([bytes("cp932"), bytes("gbk")]);
-static ENCODING_LABELS: EncodingChoices =
-    EncodingChoices([bytes("Shift-JIS（日文原版）"), bytes("GBK（简体中文）")]);
+static ENCODINGS: EncodingChoices =
+    EncodingChoices([bytes("game"), bytes("cp932"), bytes("gbk"), bytes("utf8")]);
+static ENCODING_LABELS: EncodingChoices = EncodingChoices([
+    bytes("跟随游戏"), bytes("Shift-JIS"), bytes("GBK"), bytes("UTF-8"),
+]);
 static SCHEMA: Schema = Schema([
     boolean(
         "trace",
@@ -110,14 +112,14 @@ static SCHEMA: Schema = Schema([
     ConfigField {
         max_bytes: 128,
         choices: ENCODINGS.0.as_ptr(),
-        choice_count: 2,
+        choice_count: ENCODINGS.0.len(),
         choice_labels: ENCODING_LABELS.0.as_ptr(),
         ..field(
             "text_encoding",
             "文本显示编码",
             "语言",
-            "决定游戏画面上的文字按哪种编码解码显示，汉化版通常需要 GBK；资源文件名与脚本逻辑不受影响。",
-            value(VALUE_ENUM, bytes("cp932")),
+            "覆盖剧情脚本的字符编码。「跟随游戏」会读取游戏自己的设置。",
+            value(VALUE_ENUM, bytes("game")),
         )
     },
     ConfigField {
@@ -168,8 +170,10 @@ unsafe fn parse_configuration(
                 config.display.text_encoding = match unsafe { entry.value.text.text(128) }
                     .map_err(|s| failure(s, "invalid display encoding"))?
                 {
-                    "cp932" => DisplayEncoding::Cp932,
-                    "gbk" => DisplayEncoding::Gbk,
+                    "game" => None,
+                    "cp932" => Some(TextEncoding::ShiftJis),
+                    "gbk" => Some(TextEncoding::Gbk),
+                    "utf8" => Some(TextEncoding::Utf8),
                     _ => unreachable!("schema validates display encoding"),
                 }
             }
@@ -1451,14 +1455,10 @@ mod localization_config_tests {
     fn configured_display_encoding_reaches_the_native_decoder() {
         let entries = [text("text_encoding", VALUE_ENUM, "gbk")];
         let config = unsafe { parse_configuration(&entries) }.unwrap();
-        let (decoded, _, malformed) = config.display.text_encoding.encoding().decode(b"\xd6\xd0\xce\xc4");
-        assert!(!malformed);
-        assert_eq!(decoded, "中文");
+        assert_eq!(config.display.text_encoding, Some(TextEncoding::Gbk));
 
         let config = unsafe { parse_configuration(&[]) }.unwrap();
-        let (decoded, _, malformed) = config.display.text_encoding.encoding().decode(b"\x93\xfa\x96\x7b");
-        assert!(!malformed);
-        assert_eq!(decoded, "日本");
+        assert_eq!(config.display.text_encoding, None);
     }
     #[test]
     fn descriptor_and_schema_satisfy_v3_contract() {

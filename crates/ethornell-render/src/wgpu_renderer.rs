@@ -1,6 +1,6 @@
-use ab_glyph::FontArc;
 #[cfg(test)]
 use ab_glyph::Font;
+use ab_glyph::FontArc;
 use ethornell_core::{EthornellError, NativeBlendPath, Result, classify_native_blend};
 use ethornell_image::DecodedImage;
 use std::collections::{BTreeMap, BTreeSet};
@@ -8,7 +8,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use winit::window::Window;
 
 use crate::shared::*;
-use crate::{FontProvider, TextureId};
+use crate::{FontFallback, TextureId};
 
 fn validate_surface_size(width: u32, height: u32, limit: u32) -> Result<()> {
     if width == 0 || height == 0 || width > limit || height > limit {
@@ -68,6 +68,7 @@ fn surface_configuration(
         ));
     }
     Ok(wgpu::SurfaceConfiguration {
+        color_space: wgpu::SurfaceColorSpace::Auto,
         usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
         format,
         width,
@@ -186,8 +187,7 @@ pub struct Renderer<'w> {
     adapter_name: String,
     /// How the game frame fills the surface (Sys81:61's effective mode).
     presentation_scale: PresentationScale,
-    surface: Option<wgpu::Surface<'w>>,
-    capture: Option<(wgpu::Texture, wgpu::Buffer, u32)>,
+    surface: wgpu::Surface<'w>,
     device: wgpu::Device,
     queue: wgpu::Queue,
     config: wgpu::SurfaceConfiguration,
@@ -205,6 +205,7 @@ pub struct Renderer<'w> {
     next_texture_id: TextureId,
     commands: Vec<RenderCommand>,
     font: FontArc,
+    font_fallback: FontFallback,
     virtual_width: f32,
     virtual_height: f32,
     surface_suspended: bool,
@@ -226,7 +227,9 @@ impl<'w> Renderer<'w> {
     #[cfg(feature = "desktop-window")]
     pub async fn new_with_font(window: std::sync::Arc<dyn Window>, font: FontArc) -> Result<Self> {
         let size = window.surface_size();
-        let instance = wgpu::Instance::default();
+        let instance = wgpu::Instance::new(wgpu::InstanceDescriptor::new_with_display_handle(
+            Box::new(window.clone()),
+        ));
         let surface = instance
             .create_surface(window)
             .map_err(|err| EthornellError::Other(format!("create surface failed: {err}")))?;
@@ -242,46 +245,26 @@ impl<'w> Renderer<'w> {
         height: u32,
         font: FontArc,
     ) -> Result<Self> {
-        Self::create(instance, Some(surface), width, height, font).await
-    }
-
-    /// Uses the shared compositor without owning a window or presenting.
-    pub async fn offscreen(width: u32, height: u32, font: Option<FontArc>) -> Result<Self> {
-        let font = match font {
-            Some(font) => font,
-            None => load_system_cjk_font()?,
-        };
-        Self::create(&wgpu::Instance::default(), None, width, height, font).await
-    }
-
-    async fn create(
-        instance: &wgpu::Instance,
-        surface: Option<wgpu::Surface<'w>>,
-        width: u32,
-        height: u32,
-        font: FontArc,
-    ) -> Result<Self> {
         validate_surface_size(width, height, u32::MAX)?;
         let adapter = instance
             .request_adapter(&wgpu::RequestAdapterOptions {
+                apply_limit_buckets: false,
                 power_preference: wgpu::PowerPreference::HighPerformance,
-                compatible_surface: surface.as_ref(),
+                compatible_surface: Some(&surface),
                 force_fallback_adapter: false,
             })
             .await
-            .ok_or_else(|| EthornellError::Other("no compatible wgpu adapter".into()))?;
+            .map_err(|err| EthornellError::Other(format!("no compatible wgpu adapter: {err}")))?;
         let adapter_name = adapter.get_info().name;
         let adapter_limits = adapter.limits();
         let required_limits = renderer_limits(&adapter_limits)?;
         let (device, queue) = adapter
-            .request_device(
-                &wgpu::DeviceDescriptor {
-                    label: Some("ethornell-device"),
-                    required_features: wgpu::Features::empty(),
-                    required_limits,
-                },
-                None,
-            )
+            .request_device(&wgpu::DeviceDescriptor {
+                label: Some("ethornell-device"),
+                required_features: wgpu::Features::empty(),
+                required_limits,
+                ..Default::default()
+            })
             .await
             .map_err(|err| EthornellError::Other(format!("request device failed: {err}")))?;
         let gpu_fault = std::sync::Arc::new(std::sync::Mutex::new(None));
@@ -292,31 +275,20 @@ impl<'w> Renderer<'w> {
             }
         });
         let validation_fault = gpu_fault.clone();
-        device.on_uncaptured_error(Box::new(move |error| {
+        device.on_uncaptured_error(std::sync::Arc::new(move |error| {
             if let Ok(mut fault) = validation_fault.lock() {
                 *fault = Some(format!("GPU error: {error}"));
             }
         }));
-        validate_surface_size(width, height, device.limits().max_texture_dimension_2d)?;
-        let config = if let Some(surface) = surface.as_ref() {
-            let caps = surface.get_capabilities(&adapter);
-            surface_configuration(&caps, width, height, device.limits().max_texture_dimension_2d)?
-        } else {
-            wgpu::SurfaceConfiguration {
-                usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
-                format: wgpu::TextureFormat::Rgba8Unorm,
-                width,
-                height,
-                present_mode: wgpu::PresentMode::Fifo,
-                alpha_mode: wgpu::CompositeAlphaMode::Opaque,
-                view_formats: vec![],
-                desired_maximum_frame_latency: 2,
-            }
-        };
+        let caps = surface.get_capabilities(&adapter);
+        let config = surface_configuration(
+            &caps,
+            width,
+            height,
+            device.limits().max_texture_dimension_2d,
+        )?;
         let format = config.format;
-        if let Some(surface) = surface.as_ref() {
-            surface.configure(&device, &config);
-        }
+        surface.configure(&device, &config);
 
         let bind_group_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("ethornell-texture-layout"),
@@ -345,8 +317,8 @@ impl<'w> Renderer<'w> {
         });
         let pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
             label: Some("ethornell-2d-pipeline-layout"),
-            bind_group_layouts: &[&bind_group_layout],
-            push_constant_ranges: &[],
+            bind_group_layouts: &[Some(&bind_group_layout)],
+            immediate_size: 0,
         });
         let create_pipeline = |label: &'static str, blend: Option<wgpu::BlendState>| {
             device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
@@ -354,12 +326,14 @@ impl<'w> Renderer<'w> {
                 layout: Some(&pipeline_layout),
                 vertex: wgpu::VertexState {
                     module: &shader,
-                    entry_point: "vs_main",
-                    buffers: &[Vertex::layout()],
+                    entry_point: Some("vs_main"),
+                    compilation_options: Default::default(),
+                    buffers: &[Some(Vertex::layout())],
                 },
                 fragment: Some(wgpu::FragmentState {
                     module: &shader,
-                    entry_point: "fs_main",
+                    entry_point: Some("fs_main"),
+                    compilation_options: Default::default(),
                     targets: &[Some(wgpu::ColorTargetState {
                         format,
                         blend,
@@ -369,7 +343,8 @@ impl<'w> Renderer<'w> {
                 primitive: wgpu::PrimitiveState::default(),
                 depth_stencil: None,
                 multisample: wgpu::MultisampleState::default(),
-                multiview: None,
+                multiview_mask: None,
+                cache: None,
             })
         };
         let alpha_pipeline = create_pipeline(
@@ -439,7 +414,6 @@ impl<'w> Renderer<'w> {
             adapter_name,
             presentation_scale: PresentationScale::Fit,
             surface,
-            capture: None,
             device,
             queue,
             config,
@@ -462,6 +436,7 @@ impl<'w> Renderer<'w> {
             next_texture_id: 1,
             commands: Vec::new(),
             font,
+            font_fallback: FontFallback::default(),
             virtual_width: 1280.0,
             virtual_height: 720.0,
             surface_suspended: false,
@@ -495,14 +470,14 @@ impl<'w> Renderer<'w> {
         }
         let instance = wgpu::Instance::new(wgpu::InstanceDescriptor {
             backends: backend,
-            ..Default::default()
+            ..wgpu::InstanceDescriptor::new_without_display_handle()
         });
         // SAFETY: the host guarantees the raw window lifetime as documented.
         let surface = unsafe {
             instance.create_surface_unsafe(wgpu::SurfaceTargetUnsafe::RawHandle {
-                raw_display_handle: raw_window_handle::RawDisplayHandle::Android(
+                raw_display_handle: Some(raw_window_handle::RawDisplayHandle::Android(
                     raw_window_handle::AndroidDisplayHandle::new(),
-                ),
+                )),
                 raw_window_handle: raw_window_handle::RawWindowHandle::AndroidNdk(
                     raw_window_handle::AndroidNdkWindowHandle::new(window),
                 ),
@@ -524,7 +499,7 @@ impl<'w> Renderer<'w> {
         validate_surface_size(width, height, u32::MAX)?;
         let instance = wgpu::Instance::new(wgpu::InstanceDescriptor {
             backends: wgpu::Backends::GL,
-            ..Default::default()
+            ..wgpu::InstanceDescriptor::new_without_display_handle()
         });
         let surface = instance
             .create_surface(wgpu::SurfaceTarget::OffscreenCanvas(canvas))
@@ -544,27 +519,30 @@ impl<'w> Renderer<'w> {
         width: u32,
         height: u32,
         font: FontArc,
+        font_fallback: FontFallback,
     ) -> Result<Self> {
         let view = std::ptr::NonNull::new(ui_view)
             .ok_or_else(|| EthornellError::Other("null UIView".into()))?;
         validate_surface_size(width, height, u32::MAX)?;
         let instance = wgpu::Instance::new(wgpu::InstanceDescriptor {
             backends: wgpu::Backends::METAL,
-            ..Default::default()
+            ..wgpu::InstanceDescriptor::new_without_display_handle()
         });
         // SAFETY: the host guarantees the view's lifetime as documented.
         let surface = unsafe {
             instance.create_surface_unsafe(wgpu::SurfaceTargetUnsafe::RawHandle {
-                raw_display_handle: raw_window_handle::RawDisplayHandle::UiKit(
+                raw_display_handle: Some(raw_window_handle::RawDisplayHandle::UiKit(
                     raw_window_handle::UiKitDisplayHandle::new(),
-                ),
+                )),
                 raw_window_handle: raw_window_handle::RawWindowHandle::UiKit(
                     raw_window_handle::UiKitWindowHandle::new(view),
                 ),
             })
         }
         .map_err(|err| EthornellError::Other(format!("create iOS surface failed: {err}")))?;
-        Self::from_surface(&instance, surface, width, height, font).await
+        let mut renderer = Self::from_surface(&instance, surface, width, height, font).await?;
+        renderer.font_fallback = font_fallback;
+        Ok(renderer)
     }
 
     pub fn set_presentation_scale(&mut self, scale: PresentationScale) {
@@ -627,6 +605,18 @@ impl<'w> Renderer<'w> {
     }
 
     pub fn insert_rgba(&mut self, image: &DecodedImage) -> Result<TextureHandle> {
+        self.insert_rgba_with_opaque(image, None)
+    }
+
+    pub fn insert_opaque_rgba(&mut self, image: &DecodedImage) -> Result<TextureHandle> {
+        self.insert_rgba_with_opaque(image, Some(true))
+    }
+
+    fn insert_rgba_with_opaque(
+        &mut self,
+        image: &DecodedImage,
+        known_opaque: Option<bool>,
+    ) -> Result<TextureHandle> {
         self.check_gpu()?;
         validate_rgba(image)?;
         self.validate_texture_size(image)?;
@@ -635,7 +625,7 @@ impl<'w> Renderer<'w> {
             .next_texture_id
             .checked_add(1)
             .ok_or_else(|| EthornellError::Other("texture ID space exhausted".into()))?;
-        let record = self.create_texture_record(image);
+        let record = self.create_texture_record(image, known_opaque);
         self.textures.insert(id, record);
         Ok(TextureHandle {
             id,
@@ -648,6 +638,23 @@ impl<'w> Renderer<'w> {
         &mut self,
         handle: &TextureHandle,
         image: &DecodedImage,
+    ) -> Result<TextureHandle> {
+        self.update_rgba_with_opaque(handle, image, None)
+    }
+
+    pub fn update_opaque_rgba(
+        &mut self,
+        handle: &TextureHandle,
+        image: &DecodedImage,
+    ) -> Result<TextureHandle> {
+        self.update_rgba_with_opaque(handle, image, Some(true))
+    }
+
+    fn update_rgba_with_opaque(
+        &mut self,
+        handle: &TextureHandle,
+        image: &DecodedImage,
+        known_opaque: Option<bool>,
     ) -> Result<TextureHandle> {
         self.check_gpu()?;
         validate_rgba(image)?;
@@ -663,15 +670,17 @@ impl<'w> Renderer<'w> {
                 .ok_or_else(|| EthornellError::Parse("unknown texture handle".into()))?;
             self.write_texture(&record.texture, image);
             if let Some(record) = self.textures.get_mut(&handle.id) {
-                record.opaque = image
-                    .rgba
-                    .as_chunks::<4>()
-                    .0
-                    .iter()
-                    .all(|pixel| pixel[3] == 255);
+                record.opaque = known_opaque.unwrap_or_else(|| {
+                    image
+                        .rgba
+                        .as_chunks::<4>()
+                        .0
+                        .iter()
+                        .all(|pixel| pixel[3] == 255)
+                });
             }
         } else {
-            let record = self.create_texture_record(image);
+            let record = self.create_texture_record(image, known_opaque);
             self.textures.insert(handle.id, record);
         }
         Ok(TextureHandle {
@@ -697,7 +706,9 @@ impl<'w> Renderer<'w> {
     /// A lost device/validation/OOM fault is terminal for this renderer. The
     /// host must report it and stop, or drop/rebuild and re-upload all textures.
     pub fn check_gpu(&self) -> Result<()> {
-        self.device.poll(wgpu::Maintain::Poll);
+        self.device
+            .poll(wgpu::PollType::Poll)
+            .map_err(|error| EthornellError::Other(format!("GPU poll failed: {error}")))?;
         let fault = self
             .gpu_fault
             .lock()
@@ -708,7 +719,11 @@ impl<'w> Renderer<'w> {
         Ok(())
     }
 
-    fn create_texture_record(&self, image: &DecodedImage) -> TextureRecord {
+    fn create_texture_record(
+        &self,
+        image: &DecodedImage,
+        known_opaque: Option<bool>,
+    ) -> TextureRecord {
         let texture = self.device.create_texture(&wgpu::TextureDescriptor {
             label: Some("ethornell-rgba-texture"),
             size: wgpu::Extent3d {
@@ -754,25 +769,27 @@ impl<'w> Renderer<'w> {
             nearest_bind_group,
             width: image.width,
             height: image.height,
-            opaque: image
-                .rgba
-                .as_chunks::<4>()
-                .0
-                .iter()
-                .all(|pixel| pixel[3] == 255),
+            opaque: known_opaque.unwrap_or_else(|| {
+                image
+                    .rgba
+                    .as_chunks::<4>()
+                    .0
+                    .iter()
+                    .all(|pixel| pixel[3] == 255)
+            }),
         }
     }
 
     fn write_texture(&self, texture: &wgpu::Texture, image: &DecodedImage) {
         self.queue.write_texture(
-            wgpu::ImageCopyTexture {
+            wgpu::TexelCopyTextureInfo {
                 texture,
                 mip_level: 0,
                 origin: wgpu::Origin3d::ZERO,
                 aspect: wgpu::TextureAspect::All,
             },
             &image.rgba,
-            wgpu::ImageDataLayout {
+            wgpu::TexelCopyBufferLayout {
                 offset: 0,
                 bytes_per_row: Some(image.width * 4),
                 rows_per_image: Some(image.height),
@@ -800,10 +817,7 @@ impl<'w> Renderer<'w> {
         validate_surface_size(width, height, self.device.limits().max_texture_dimension_2d)?;
         self.config.width = width;
         self.config.height = height;
-        if let Some(surface) = self.surface.as_ref() {
-            surface.configure(&self.device, &self.config);
-        }
-        self.capture = None;
+        self.surface.configure(&self.device, &self.config);
         self.surface_suspended = false;
         Ok(())
     }
@@ -828,87 +842,23 @@ impl<'w> Renderer<'w> {
         if self.surface_suspended {
             return Ok(());
         }
-        let surface = self.surface.as_ref().ok_or_else(|| EthornellError::Other("offscreen target requires capture_rgba".into()))?;
-        let frame = match surface.get_current_texture() {
-            Ok(frame) => frame,
-            Err(wgpu::SurfaceError::Lost | wgpu::SurfaceError::Outdated) => {
-                surface.configure(&self.device, &self.config);
+        let frame = match self.surface.get_current_texture() {
+            wgpu::CurrentSurfaceTexture::Success(frame)
+            | wgpu::CurrentSurfaceTexture::Suboptimal(frame) => frame,
+            wgpu::CurrentSurfaceTexture::Lost | wgpu::CurrentSurfaceTexture::Outdated => {
+                self.surface.configure(&self.device, &self.config);
                 return Ok(());
             }
-            Err(wgpu::SurfaceError::Timeout) => return Ok(()),
-            Err(err) => return Err(EthornellError::Other(format!("surface error: {err}"))),
+            wgpu::CurrentSurfaceTexture::Timeout | wgpu::CurrentSurfaceTexture::Occluded => {
+                return Ok(());
+            }
+            wgpu::CurrentSurfaceTexture::Validation => {
+                return Err(EthornellError::Other("surface validation failed".into()));
+            }
         };
         let view = frame
             .texture
             .create_view(&wgpu::TextureViewDescriptor::default());
-        self.render_view(&view)?;
-        frame.present();
-        Ok(())
-    }
-
-    /// Reads the final GPU composition, including text and game UI.
-    pub fn capture_rgba(&mut self, cancelled: impl Fn() -> bool) -> Result<Vec<u8>> {
-        self.check_gpu()?;
-        if self.surface.is_some() {
-            return Err(EthornellError::Other("capture requires an offscreen target".into()));
-        }
-        if self.capture.is_none() {
-            let stride = (self.config.width * 4).div_ceil(wgpu::COPY_BYTES_PER_ROW_ALIGNMENT)
-                * wgpu::COPY_BYTES_PER_ROW_ALIGNMENT;
-            let texture = self.device.create_texture(&wgpu::TextureDescriptor {
-                label: Some("ethornell-embedded-frame"),
-                size: wgpu::Extent3d { width: self.config.width, height: self.config.height, depth_or_array_layers: 1 },
-                mip_level_count: 1, sample_count: 1, dimension: wgpu::TextureDimension::D2,
-                format: self.config.format,
-                usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
-                view_formats: &[],
-            });
-            let buffer = self.device.create_buffer(&wgpu::BufferDescriptor {
-                label: Some("ethornell-embedded-readback"),
-                size: u64::from(stride) * u64::from(self.config.height),
-                usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
-                mapped_at_creation: false,
-            });
-            self.capture = Some((texture, buffer, stride));
-        }
-        let view = self.capture.as_ref().unwrap().0.create_view(&Default::default());
-        self.render_view(&view)?;
-        let (texture, buffer, stride) = self.capture.as_ref().unwrap();
-        let mut encoder = self.device.create_command_encoder(&Default::default());
-        encoder.copy_texture_to_buffer(
-            wgpu::ImageCopyTexture { texture, mip_level: 0, origin: wgpu::Origin3d::ZERO, aspect: wgpu::TextureAspect::All },
-            wgpu::ImageCopyBuffer { buffer, layout: wgpu::ImageDataLayout { offset: 0, bytes_per_row: Some(*stride), rows_per_image: Some(self.config.height) } },
-            wgpu::Extent3d { width: self.config.width, height: self.config.height, depth_or_array_layers: 1 },
-        );
-        self.queue.submit(Some(encoder.finish()));
-        let (sender, receiver) = std::sync::mpsc::sync_channel(1);
-        buffer.slice(..).map_async(wgpu::MapMode::Read, move |result| { let _ = sender.send(result); });
-        loop {
-            if cancelled() {
-                buffer.unmap();
-                return Err(EthornellError::Other("frame capture cancelled".into()));
-            }
-            self.device.poll(wgpu::Maintain::Poll);
-            match receiver.try_recv() {
-                Ok(result) => { result.map_err(|e| EthornellError::Other(e.to_string()))?; break; }
-                Err(std::sync::mpsc::TryRecvError::Empty) => std::thread::sleep(std::time::Duration::from_millis(1)),
-                Err(error) => return Err(EthornellError::Other(error.to_string())),
-            }
-        }
-        let mapped = buffer.slice(..).get_mapped_range();
-        let row_bytes = self.config.width as usize * 4;
-        let mut rgba = Vec::with_capacity(row_bytes * self.config.height as usize);
-        for row in mapped.chunks_exact(*stride as usize) {
-            rgba.extend_from_slice(&row[..row_bytes]);
-        }
-        drop(mapped);
-        buffer.unmap();
-        self.check_gpu()?;
-        Ok(rgba)
-    }
-
-    fn render_view(&mut self, view: &wgpu::TextureView) -> Result<()> {
-        self.check_gpu()?;
         let mut draw_items = Vec::new();
         let mut frame_vertices = Vec::<Vertex>::new();
         let mut active_text_keys = BTreeSet::new();
@@ -994,14 +944,22 @@ impl<'w> Renderer<'w> {
                     clip,
                     ..
                 } => {
-                    FontProvider::require_coverage(&self.font, &text)?;
                     let key = TextCacheKey::new(&text, size, line_height, color, &styles, glow);
                     active_text_keys.insert(key.clone());
                     let handle = if let Some(handle) = self.text_cache.get(&key).cloned() {
                         handle
                     } else {
-                        let mut image =
-                            rasterize_text(&self.font, &text, size, line_height, color, &styles);
+                        self.font_fallback.require_coverage(&self.font, &text)?;
+                        let mut image = rasterize_text_with_cache(
+                            &self.font,
+                            &self.font_fallback,
+                            &text,
+                            size,
+                            line_height,
+                            color,
+                            &styles,
+                            None,
+                        );
                         if let Some(glow) = glow {
                             image = apply_text_glow(&image, glow);
                         }
@@ -1138,6 +1096,7 @@ impl<'w> Renderer<'w> {
                 color_attachments: &[Some(wgpu::RenderPassColorAttachment {
                     view: &view,
                     resolve_target: None,
+                    depth_slice: None,
                     ops: wgpu::Operations {
                         load: wgpu::LoadOp::Clear(self.clear_color),
                         store: wgpu::StoreOp::Store,
@@ -1146,6 +1105,7 @@ impl<'w> Renderer<'w> {
                 depth_stencil_attachment: None,
                 timestamp_writes: None,
                 occlusion_query_set: None,
+                multiview_mask: None,
             });
             if let Some(vertex_buffer) = frame_vertex_buffer.as_ref() {
                 pass.set_vertex_buffer(0, vertex_buffer.slice(..));
@@ -1189,6 +1149,7 @@ impl<'w> Renderer<'w> {
             }
         }
         self.queue.submit(Some(encoder.finish()));
+        self.queue.present(frame);
         Ok(())
     }
 
@@ -1371,8 +1332,8 @@ mod font_tests {
                 })
                 .collect::<Vec<_>>()
         };
-        let one = rasterize_text(&font, "H", 28.0, Some(35.0), [1.0; 4], &[]);
-        let two = rasterize_text(&font, "H\nH", 28.0, Some(35.0), [1.0; 4], &[]);
+        let one = rasterize_text(&font, &FontFallback::default(), "H", 28.0, Some(35.0), [1.0; 4], &[]);
+        let two = rasterize_text(&font, &FontFallback::default(), "H\nH", 28.0, Some(35.0), [1.0; 4], &[]);
         let first = ink_rows(&one);
         let both = ink_rows(&two);
         assert_eq!(both.len(), 2 * first.len());
@@ -1385,6 +1346,7 @@ mod font_tests {
         let font = load_system_cjk_font().expect("system CJK font");
         let image = rasterize_text(
             &font,
+            &FontFallback::default(),
             "AB",
             32.0,
             None,
@@ -1418,6 +1380,7 @@ mod surface_tests {
 
     fn capabilities() -> wgpu::SurfaceCapabilities {
         wgpu::SurfaceCapabilities {
+            format_capabilities: Default::default(),
             formats: vec![
                 wgpu::TextureFormat::Rgba8Unorm,
                 wgpu::TextureFormat::Bgra8UnormSrgb,

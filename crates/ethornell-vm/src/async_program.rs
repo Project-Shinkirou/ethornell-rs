@@ -33,6 +33,7 @@ impl Vm {
     pub(crate) fn set_newest_async_thread_regions(&mut self, code: u32, data: u32, slots: u32) {
         if let Some(task) = self.async_tasks.last_mut() {
             task.vm.thread.set_region_sizes(code, data, slots);
+            task.vm.sync_region_reservations(task.vm.active_code_used_end());
         }
     }
 
@@ -92,13 +93,14 @@ impl Vm {
         // an idle thread must not keep another 1 MiB snapshot of it.
         let mut vm = Vm::with_buffers(Vec::new(), Vec::new());
         vm.native_abi_profile = self.native_abi_profile;
+        vm.modern_pointer_tags = self.modern_pointer_tags;
         vm.graph_text_encoding = self.graph_text_encoding;
+        vm.game_encodings = self.game_encodings;
         vm.system80_shared = Arc::clone(&self.system80_shared);
         vm.system81_shared = Arc::clone(&self.system81_shared);
         vm.heap_ptr = self.heap_ptr;
-        vm.record_tables = self.record_tables.clone();
+        // The record tables move with process memory as threads run.
         vm.next_record_table_handle = self.next_record_table_handle;
-        vm.indexed_record_tables = self.indexed_record_tables.clone();
         vm.next_indexed_record_handle = self.next_indexed_record_handle;
         vm.script_records = self.script_records.clone();
         vm.string_hash_tables = self.string_hash_tables.clone();
@@ -551,7 +553,7 @@ impl Vm {
         None
     }
 
-    fn refresh_thread_links(&mut self) {
+    pub(super) fn refresh_thread_links(&mut self) {
         let thread_ids = self
             .async_tasks
             .iter()
@@ -655,27 +657,33 @@ fn hand_over_memory(source: &mut Vm, destination: &mut Vm) {
     }
     let mut scratch = std::mem::take(&mut source.local_window_scratch);
     let mut window = take_local_window(destination);
-    let bounds = live.local_bounds();
-    let incoming_bounds = window.prefix_lengths();
-    window.exchange_bounded(&mut live[local], &mut scratch, bounds);
-    live.set_local_bounds(incoming_bounds);
+    let bounds = live.local_spans();
+    let incoming_bounds = window.spans();
+    window.exchange_spanned(&mut live[local], &mut scratch, bounds);
+    live.set_local_spans(incoming_bounds);
     source.parked_local = Some(window);
     destination.memory = live;
     destination.local_window_scratch = scratch;
 
+    exchange_memory_shadows(&mut source.mem_values, &mut destination.mem_values);
+    exchange_memory_shadows(&mut source.guest_strings, &mut destination.guest_strings);
+}
+
+fn exchange_memory_shadows<T>(
+    source: &mut std::collections::BTreeMap<u32, T>,
+    destination: &mut std::collections::BTreeMap<u32, T>,
+) {
     let local_keys = LOCAL_MEMORY_BASE..HEAP_MEMORY_BASE as u32;
     let source_locals = source
-        .mem_values
         .extract_if(local_keys.clone(), |_, _| true)
         .collect::<Vec<_>>();
     let destination_locals = destination
-        .mem_values
         .extract_if(local_keys, |_, _| true)
         .collect::<Vec<_>>();
-    std::mem::swap(&mut source.mem_values, &mut destination.mem_values);
-    destination.mem_values.extend(destination_locals);
-    source.mem_values.clear();
-    source.mem_values.extend(source_locals);
+    std::mem::swap(source, destination);
+    destination.extend(destination_locals);
+    source.clear();
+    source.extend(source_locals);
 }
 
 /// A thread's own local region, out of its parked copy or its buffer (a new
@@ -710,18 +718,19 @@ pub(crate) fn local_byte(vm: &Vm, addr: usize) -> u8 {
 
 /// Exchange a parked local window with the active process buffer, including
 /// the write bounds. Child threads borrow their owner's window this way so a
-/// compact snapshot need not expand to 2 MiB merely to lend it for one pass.
+/// compact snapshot need not expand to the full window merely to lend it for one pass.
 pub(crate) fn exchange_saved_local(vm: &mut Vm, window: &mut LocalWindow) {
     if vm.memory.len() < HEAP_MEMORY_BASE {
         vm.memory.resize(HEAP_MEMORY_BASE, 0);
     }
-    let bounds = vm.memory.local_bounds();
-    let incoming_bounds = window.prefix_lengths();
-    window.exchange_bounded(
+    let bounds = vm.memory.local_spans();
+    let incoming_bounds = window.spans();
+    window.exchange_spanned(
         &mut vm.memory[LOCAL_MEMORY_BASE as usize..HEAP_MEMORY_BASE],
-        &mut vm.local_window_scratch, bounds,
+        &mut vm.local_window_scratch,
+        bounds,
     );
-    vm.memory.set_local_bounds(incoming_bounds);
+    vm.memory.set_local_spans(incoming_bounds);
 }
 
 /// A thread's local region wherever it is: parked, or in its buffer.
@@ -735,7 +744,7 @@ pub(crate) fn local_window_mut(vm: &mut Vm) -> &mut [u8] {
     }
 }
 
-fn transfer_async_shared_state(source: &mut Vm, destination: &mut Vm) {
+pub(crate) fn transfer_async_shared_state(source: &mut Vm, destination: &mut Vm) {
     let trace_records = std::env::var_os("TRACE_ASYNC_RECORDS").is_some();
     if trace_records {
         tracing::info!(
@@ -760,6 +769,10 @@ fn transfer_async_shared_state(source: &mut Vm, destination: &mut Vm) {
         &mut destination.heap_free_blocks,
     );
     std::mem::swap(&mut source.target_heap, &mut destination.target_heap);
+    // D0 managers live in native process globals (4A14E0 / 1400FB030),
+    // not in CThread. Move their ownership with the heap/global window.
+    std::mem::swap(&mut source.logic, &mut destination.logic);
+
     std::mem::swap(&mut source.record_tables, &mut destination.record_tables);
     std::mem::swap(
         &mut source.next_record_table_handle,
@@ -909,6 +922,30 @@ fn read_u32(memory: &[u8], addr: usize) -> u32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn native_buffers_and_logic_handles_follow_cooperative_thread_handover() {
+        let mut root=Vm::new();let mut child=Vm::new();
+        for vm in [&mut root,&mut child] {vm.set_native_abi_profile(crate::NativeAbiProfile::ModernFused);}
+        child.system81_shared=Arc::clone(&root.system81_shared);
+        root.stack=vec![Value::Ptr(128),Value::Str("shared".into())];
+        assert_eq!(root.execute_buffer_extension(0x88).unwrap(),0);
+        let buffer=root.read_int(128,2).unwrap();
+        root.stack=vec![Value::Ptr(132)];
+        assert_eq!(root.execute_legacy_3d(0x40).unwrap(),Some(Value::Int(0)));
+        let space=root.read_int(132,2).unwrap();
+        root.stack=[space as i32,0,0,0,0,65536,0,0,65536,65536,65536,1,0].into_iter().map(Value::Int).collect();
+        assert_eq!(root.execute_legacy_3d(0x60).unwrap(),Some(Value::Int(0)));
+        transfer_async_shared_state(&mut root,&mut child);
+        assert_eq!(child.read_shadowed_c_string(buffer).unwrap(),"shared");
+        child.stack=vec![Value::Int(space as i32),Value::Int(0),Value::Int(4),Value::Int(99)];
+        assert_eq!(child.execute_legacy_3d(0x62).unwrap(),Some(Value::Int(0)));
+        transfer_async_shared_state(&mut child,&mut root);
+        root.stack=vec![Value::Ptr(256),Value::Int(space as i32),Value::Int(0),Value::Int(4)];
+        assert_eq!(root.execute_legacy_3d(0x63).unwrap(),Some(Value::Int(0)));
+        assert_eq!(root.read_int(256,2).unwrap(),99);
+        assert_eq!(root.read_shadowed_c_string(buffer).unwrap(),"shared");
+    }
 
     #[test]
     fn shadow_transfer_replaces_globals_but_preserves_local_and_heap_values() {
@@ -1067,6 +1104,48 @@ mod tests {
             &child.memory[(LOCAL_MEMORY_BASE + crate::CODE_WINDOW_OFFSET) as usize..][..code.len()],
             &code,
         );
+    }
+
+    #[test]
+    fn record_tables_move_between_threads_without_idle_snapshots() {
+        let mut root = Vm::new();
+        let slot = root.alloc_heap(4);
+        let indexed_slot = root.alloc_heap(4);
+        let source = root.alloc_heap(8192);
+        let destination = root.alloc_heap(8192);
+        let key = Value::Str("shared record".into());
+        root.write_int(source, 2, 0x1234_5678).unwrap();
+        root.sys_record_table_open(slot, 8192).unwrap();
+        let handle = root.read_int(slot, 2).unwrap();
+        root.sys_record_table_copy(handle, key.clone(), source).unwrap();
+        root.sys_indexed_record_open(indexed_slot, 2, 8192).unwrap();
+        let indexed = root.read_int(indexed_slot, 2).unwrap();
+        root.sys_indexed_record_push(indexed, source).unwrap();
+
+        let program = ethornell_script::parse_bp_program(None, &[0x17]);
+        root.start_async_program_with_args(Value::Program(Arc::new(program)), Vec::new(), false)
+            .unwrap();
+        let mut child = root.async_tasks.pop().unwrap().vm;
+        assert!(child.record_tables.is_empty());
+        assert!(child.indexed_record_tables.is_empty());
+
+        transfer_async_shared_state(&mut root, &mut child);
+        assert!(root.record_tables.is_empty());
+        assert!(root.indexed_record_tables.is_empty());
+        assert_eq!(
+            child.sys_record_table_fetch(destination, handle, key, 0).unwrap(),
+            Value::Int(0)
+        );
+        assert_eq!(child.read_int(destination, 2).unwrap(), 0x1234_5678);
+        assert_eq!(child.sys_indexed_record_load(destination, indexed, 0).unwrap(), 0);
+        assert_eq!(child.read_int(destination, 2).unwrap(), 0x1234_5678);
+        assert_eq!(child.sys_indexed_record_remove(indexed, 0, 1), 0);
+
+        transfer_async_shared_state(&mut child, &mut root);
+        assert!(child.record_tables.is_empty());
+        assert!(child.indexed_record_tables.is_empty());
+        assert_eq!(root.record_tables.len(), 1);
+        assert_eq!(root.sys_indexed_record_load(destination, indexed, 0).unwrap(), 2);
     }
 
     #[test]

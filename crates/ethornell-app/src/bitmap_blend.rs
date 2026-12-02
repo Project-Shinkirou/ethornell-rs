@@ -449,6 +449,32 @@ pub(crate) fn blit_add(
     }
 }
 
+/// FD 408D10 option 0x01220000 affects only ARGB -> ARGB addition
+/// (40DE80 -> 40E420). Pairs are skipped only when both alphas are zero;
+/// otherwise every lane in both pixels is accumulated without alpha weighting.
+pub(crate) fn blit_mode_with_options(
+    destination: &mut DecodedImage, df: i32, source: &DecodedImage, sf: i32,
+    x: i32, y: i32, mode: i32, parameter: i32, additive_coverage: bool,
+) -> bool {
+    if additive_coverage && df == 2 && sf == 2 && matches!(mode, 2 | 0x21) {
+        let p = if mode == 2 { parameter } else { 256 - parameter }.clamp(0,256);
+        if p != 0 {
+            for_each_pair(destination, source, x, y,
+                |s,d| {
+                    if s[3] != 0 || s[7] != 0 {
+                        for i in 0..8 { d[i] = clamp_u8(i32::from(d[i]) + (i32::from(s[i])*p >> 8)); }
+                    }
+                },
+                |s,d| {
+                    if s[3] != 0 {
+                        for i in 0..4 { d[i] = clamp_u8(i32::from(d[i]) + (i32::from(s[i])*p >> 8)); }
+                    }
+                });
+        }
+        true
+    } else { blit_mode(destination, df, source, sf, x, y, mode, parameter) }
+}
+
 /// Mode 3 (subtractive): only an ARGB source into an RGB destination is
 /// implemented by the target; every other pair leaves the destination alone.
 pub(crate) fn blit_subtract(
@@ -971,6 +997,38 @@ pub(crate) fn blit_mode(
 /// bitmaps must have the cache format, 1 or 2; the result covers their
 /// common size.
 ///
+/// 40BD60 -> 40BDB0: combine two straight-alpha sources in premultiplied
+/// space, then put the result over an RGB destination. This deliberately
+/// retains the native two stages of integer truncation; composing an
+/// independently rounded cache with alpha-over gives different pixels.
+pub(crate) fn blend_two_sources_over_rgb(destination:&mut DecodedImage,first:&DecodedImage,second:&DecodedImage,mix:i32,transparency:i32) {
+    if transparency as u32>=256 {return}
+    let keep=256-transparency;
+    let mul=|a:i32,b:i32|((a as i16 as i32)*(b as i16 as i32))>>16;
+    for y in 0..destination.height.min(first.height).min(second.height) as usize {
+        for x in 0..destination.width.min(first.width).min(second.width) as usize {
+            let d=(y*destination.width as usize+x)*4;
+            let a=(y*first.width as usize+x)*4;
+            let b=(y*second.width as usize+x)*4;
+            let premul=|pixel:&[u8]|->[i32;4] {
+                let alpha=pixel[3] as i32;
+                let weight=alpha*keep>>8;
+                [pixel[0] as i32*weight>>8,pixel[1] as i32*weight>>8,pixel[2] as i32*weight>>8,weight]
+            };
+            let a=premul(&first.rgba[a..a+4]);let b=premul(&second.rgba[b..b+4]);
+            let mixed: [i32;4]=std::array::from_fn(|n|a[n]+mul((b[n]-a[n])<<4,mix.wrapping_shl(4)));
+            if mixed[3]!=0 {
+                // The target format-1 fourth byte is padding, not alpha.
+                for n in 0..3 {
+                    let background=mul((destination.rgba[d+n] as i32)<<4,(256-mixed[3])<<4);
+                    destination.rgba[d+n]=(background+mixed[n]).clamp(0,255) as u8;
+                }
+                destination.rgba[d+3]=0;
+            }
+        }
+    }
+}
+
 /// Format 1 (sub_40C1B0) mixes all four bytes:
 /// `p + floor((s - p) * t / 256)`. Format 2 (sub_40C430) weights the
 /// colour by alpha: with `wp = (256 - t) * ap` and `total = wp + t * as`,
@@ -982,29 +1040,139 @@ pub(crate) fn crossfade_cache(
     format: i32,
     transition: i32,
 ) -> Option<DecodedImage> {
+    let mut out = DecodedImage {
+        width: 0,
+        height: 0,
+        rgba: Vec::new(),
+    };
+    crossfade_cache_into(&mut out, primary, secondary, format, transition).then_some(out)
+}
+
+pub(crate) fn crossfade_cache_into(
+    out_image: &mut DecodedImage,
+    primary: &DecodedImage,
+    secondary: &DecodedImage,
+    format: i32,
+    transition: i32,
+) -> bool {
     if !matches!(format, 1 | 2) {
-        return None;
+        return false;
     }
     let width = primary.width.min(secondary.width);
     let height = primary.height.min(secondary.height);
-    let mut rgba = vec![0u8; width as usize * height as usize * 4];
-    for y in 0..height as usize {
-        for x in 0..width as usize {
-            let p = primary.rgba[(y * primary.width as usize + x) * 4..][..4]
-                .try_into()
-                .unwrap();
-            let s = secondary.rgba[(y * secondary.width as usize + x) * 4..][..4]
-                .try_into()
-                .unwrap();
-            rgba[(y * width as usize + x) * 4..][..4]
-                .copy_from_slice(&crossfade_pixel(p, s, format, transition));
-        }
+    let w = width as usize;
+    let h = height as usize;
+    let byte_len = w * h * 4;
+    out_image.width = width;
+    out_image.height = height;
+    if out_image.rgba.len() != byte_len {
+        out_image.rgba.resize(byte_len, 0);
     }
-    Some(DecodedImage {
-        width,
-        height,
-        rgba,
-    })
+    let p_stride = primary.width as usize;
+    let s_stride = secondary.width as usize;
+    let p_all = primary.rgba.as_chunks::<4>().0;
+    let s_all = secondary.rgba.as_chunks::<4>().0;
+    let dst_all = out_image.rgba.as_chunks_mut::<4>().0;
+
+    let mut blend_rows = |f: fn(&mut [[u8; 4]], &[[u8; 4]], &[[u8; 4]], i32)| {
+        if p_stride == w && s_stride == w {
+            f(dst_all, &p_all[..w * h], &s_all[..w * h], transition);
+        } else {
+            for y in 0..h {
+                let dst_row = &mut dst_all[y * w..(y + 1) * w];
+                let p_row = &p_all[y * p_stride..y * p_stride + w];
+                let s_row = &s_all[y * s_stride..y * s_stride + w];
+                f(dst_row, p_row, s_row, transition);
+            }
+        }
+    };
+
+    if format == 1 {
+        if transition == 0 {
+            blend_rows(|dst, p, _, _| dst.copy_from_slice(p));
+        } else if transition == 256 {
+            blend_rows(|dst, _, s, _| dst.copy_from_slice(s));
+        } else if (1..256).contains(&transition) {
+            blend_rows(|dst, p_row, s_row, t| {
+                for ((out, &p), &s) in dst.iter_mut().zip(p_row.iter()).zip(s_row.iter()) {
+                    for lane in 0..4 {
+                        let product = ((i32::from(s[lane]) - i32::from(p[lane])) * t) >> 8;
+                        out[lane] = (i32::from(p[lane]) + product) as u8;
+                    }
+                }
+            });
+        } else {
+            blend_rows(|dst, p_row, s_row, t| {
+                let t_scaled = i32::from((t << 4) as i16);
+                for ((out, &p), &s) in dst.iter_mut().zip(p_row.iter()).zip(s_row.iter()) {
+                    for lane in 0..4 {
+                        let delta = ((i32::from(s[lane]) - i32::from(p[lane])) << 4) as i16;
+                        let product = (i32::from(delta) * t_scaled) >> 16;
+                        out[lane] = (i32::from(p[lane]) + product).clamp(0, 255) as u8;
+                    }
+                }
+            });
+        }
+    } else if (0..=256).contains(&transition) {
+        blend_rows(|dst, p_row, s_row, t| {
+            let inv_t = 256 - t;
+            let eq_weight = inv_t >> 1;
+            for ((out, &p), &s) in dst.iter_mut().zip(p_row.iter()).zip(s_row.iter()) {
+                let pa = p[3];
+                let sa = s[3];
+                if pa == sa {
+                    if pa == 0 {
+                        *out = [0, 0, 0, 0];
+                    } else if p == s {
+                        *out = p;
+                    } else {
+                        out[0] = ((((i32::from(p[0]) - i32::from(s[0])) * eq_weight) >> 7)
+                            + i32::from(s[0])) as u8;
+                        out[1] = ((((i32::from(p[1]) - i32::from(s[1])) * eq_weight) >> 7)
+                            + i32::from(s[1])) as u8;
+                        out[2] = ((((i32::from(p[2]) - i32::from(s[2])) * eq_weight) >> 7)
+                            + i32::from(s[2])) as u8;
+                        out[3] = pa;
+                    }
+                } else if pa == 0 {
+                    let total = (t * i32::from(sa)) as u32;
+                    *out = if total == 0 {
+                        [0, 0, 0, 0]
+                    } else {
+                        [s[0], s[1], s[2], (total >> 8).min(255) as u8]
+                    };
+                } else if sa == 0 {
+                    let total = (inv_t * i32::from(pa)) as u32;
+                    *out = if total == 0 {
+                        [0, 0, 0, 0]
+                    } else {
+                        [p[0], p[1], p[2], (total >> 8).min(255) as u8]
+                    };
+                } else {
+                    let weighted_primary = inv_t * i32::from(pa);
+                    let total = (weighted_primary + t * i32::from(sa)) as u32;
+                    let weight = ((weighted_primary << 7) as u32 / total) as i32;
+                    out[0] = ((((i32::from(p[0]) - i32::from(s[0])) * weight) as i16 >> 7) as i32
+                        + i32::from(s[0]))
+                    .clamp(0, 255) as u8;
+                    out[1] = ((((i32::from(p[1]) - i32::from(s[1])) * weight) as i16 >> 7) as i32
+                        + i32::from(s[1]))
+                    .clamp(0, 255) as u8;
+                    out[2] = ((((i32::from(p[2]) - i32::from(s[2])) * weight) as i16 >> 7) as i32
+                        + i32::from(s[2]))
+                    .clamp(0, 255) as u8;
+                    out[3] = (total >> 8).min(255) as u8;
+                }
+            }
+        });
+    } else {
+        blend_rows(|dst, p_row, s_row, t| {
+            for ((out, &p), &s) in dst.iter_mut().zip(p_row.iter()).zip(s_row.iter()) {
+                *out = crossfade_pixel(p, s, 2, t);
+            }
+        });
+    }
+    true
 }
 
 pub(crate) fn crossfade_pixel(p: [u8; 4], s: [u8; 4], format: i32, t: i32) -> [u8; 4] {
@@ -1042,6 +1210,32 @@ mod tests {
             height: 1,
             rgba: pixels.concat(),
         }
+    }
+
+    #[test]
+    fn version_two_source_blend_preserves_native_truncation_and_transparency() {
+        let a=image(&[[200,0,0,255]]);let b=image(&[[40,0,0,128]]);
+        let mut destination=image(&[[10,10,10,0]]);
+        blend_two_sources_over_rgb(&mut destination,&a,&b,128,0);
+        assert_eq!(destination.rgba,[111,2,2,0]);
+        let before=destination.clone();blend_two_sources_over_rgb(&mut destination,&a,&b,128,256);
+        assert_eq!(destination,before);
+        blend_two_sources_over_rgb(&mut destination,&a,&b,256,0);
+        assert_eq!(destination.rgba,[75,1,1,0]);
+    }
+    #[test]
+    fn modern_raster_option_addition_preserves_pair_and_tail_rules() {
+        let source = image(&[[100,60,20,0],[80,40,20,64],[200,100,50,0]]);
+        let mut dst = image(&[[10,10,10,10];3]);
+        assert!(blit_mode_with_options(&mut dst,2,&source,2,0,0,2,128,true));
+        assert_eq!(dst.rgba, [60,40,20,10,50,30,20,42,10,10,10,10]);
+        // The option is not a general alpha bypass: RGB destinations retain
+        // their distinct native kernel, including its source-alpha weighting.
+        let mut ordinary = image(&[[10,10,10,10];3]);
+        let mut option = ordinary.clone();
+        blit_mode(&mut ordinary,1,&source,2,0,0,2,128);
+        blit_mode_with_options(&mut option,1,&source,2,0,0,2,128,true);
+        assert_eq!(ordinary,option);
     }
 
     #[test]

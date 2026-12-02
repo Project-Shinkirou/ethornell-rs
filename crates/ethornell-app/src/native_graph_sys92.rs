@@ -6,12 +6,23 @@ impl RuntimeTraceApi {
         &mut self,
         call: &mut ethornell_vm::NativeCallFrame,
     ) -> Option<ethornell_vm::VmResult<ethornell_vm::Value>> {
-        if call.group() != 0x92 || call.id() > 0x1f {
+        if call.group() != 0x92 || (call.id() > 0x1f && call.id() != 0x31) {
             return None;
         }
         let id = call.id();
         let stack = call.args_mut();
         let value = match id {
+            0x31 => {
+                // 48F940 -> 46B120 -> 449CA0: release by resolved native
+                // class. Return false for an invalid handle, without a trap.
+                let object = pop_int_value(stack).unwrap_or_default();
+                let removed = match self.release_native_display_object(object) {
+                    Ok(removed)=>removed,Err(error)=>return Some(Err(error)),
+                };
+                if removed { self.display_changes += 1; }
+                ethornell_vm::Value::Int(i32::from(removed))
+            }
+
             0x00 => {
                 // sub_485FA0 -> sub_462430 -> sub_409AE0. pop_args keeps
                 // native reverse-pop order, which configure_compact_wave_table
@@ -184,8 +195,13 @@ impl RuntimeTraceApi {
                 if !(4..=200).contains(&size) {return fail(format!("指定されたフォントサイズ [ {size} ] は無効です"));}
                 if !(25..=200).contains(&width_percent) {return fail(format!("指定されたフォント幅 [ {width_percent} ] は無効です"));}
                 let text=source.get(3).and_then(value_to_string).unwrap_or_default();
-                let bytes=self.display_encoding.encoding().encode(&text).0.into_owned();
-                let (glyphs,result)=snapshot::layout_styled_bitmap_text(self.text_font(),self.display_encoding,&bytes,[x,y],size as u32,width_percent,int(7)!=0,int(8)!=0,int(9) as u32,id==0x1d,if id==0x1d {int(10)}else{0},[image.width,image.height]);
+                let (glyphs, result) = snapshot::with_bitmap_text(&text, |text| {
+                    snapshot::layout_styled_bitmap_text(
+                        text, [x, y], size as u32, width_percent, int(7) != 0,
+                        int(8) != 0, int(9) as u32, id == 0x1d,
+                        if id == 0x1d { int(10) } else { 0 }, [image.width, image.height],
+                    )
+                });
                 let format=self.bitmap_formats.get(&bitmap).copied().unwrap_or(2);
                 for glyph in &glyphs {crate::bitmap_blend::blit_mode(&mut image,format,&glyph.cell,2,glyph.x,glyph.y,0,0);}
                 if !glyphs.is_empty()&&self.replace_graph_bitmap_pixels(bitmap,image) {self.clear_bitmap_text(bitmap);}
@@ -219,20 +235,12 @@ impl RuntimeTraceApi {
                 if (size - 8) as u32 > 0xC0 {
                     return fail(format!("指定されたフォントサイズ [ {size} ] は無効です"));
                 }
-                let bytes = self.display_encoding.encoding().encode(&text).0.into_owned();
-                let (glyphs, advance) = snapshot::layout_direct_bitmap_text(
-                    &bytes,
-                    self.text_font(),
-                    self.display_encoding,
-                    x,
-                    y,
-                    size as u32,
-                    bold != 0,
-                    spacing,
-                    packed_rgb as u32,
-                    image.width,
-                    image.height,
-                );
+                let (glyphs, advance) = snapshot::with_bitmap_text(&text, |text| {
+                    snapshot::layout_direct_bitmap_text(
+                        text, x, y, size as u32, bold != 0, spacing, packed_rgb as u32,
+                        image.width, image.height,
+                    )
+                });
                 if !glyphs.is_empty() {
                     let format = self.bitmap_formats.get(&bitmap).copied().unwrap_or(2);
                     for glyph in &glyphs {

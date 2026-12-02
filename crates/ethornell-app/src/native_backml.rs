@@ -34,7 +34,23 @@ impl RuntimeTraceApi {
         Ok(())
     }
 
+    /// Mark the BackML composite stale. Native CDspObjBackML only stores its
+    /// layer fields when a script or motion changes them and composites the
+    /// layers when the frame (or a capture) draws it. Rebuilding the
+    /// full-screen composite on every setter cost several full resamples per
+    /// frame while a pan animated position, alpha and progress together.
     pub(super) fn refresh_native_backml(&mut self) {
+        self.native_backml_dirty = true;
+    }
+
+    /// Composite BackML once if a setter changed it since the last draw.
+    pub(super) fn flush_native_backml(&mut self) {
+        if std::mem::take(&mut self.native_backml_dirty) {
+            self.rebuild_native_backml();
+        }
+    }
+
+    fn rebuild_native_backml(&mut self) {
         let object = self.current_graph_object.unwrap_or(0);
         if self.graph90_background_class(object) != Some(NativeBackgroundClass::BackMl)
             || !self.graph91_multilayer_background.active
@@ -69,7 +85,7 @@ impl RuntimeTraceApi {
                 continue;
             };
             let _ = resource;
-            let Some(source) = self.graph_bitmap_image(record.bitmap) else {
+            let Some(source) = self.graph_bitmap_image_cow(record.bitmap) else {
                 continue;
             };
             let sf = self
@@ -139,7 +155,7 @@ impl RuntimeTraceApi {
                     && sx == 65536
                     && sy == 65536;
                 if native_fast {
-                    crate::bitmap_blend::blit_mode(
+                    crate::bitmap_blend::blit_mode_with_options(
                         &mut out,
                         df,
                         &image,
@@ -148,6 +164,7 @@ impl RuntimeTraceApi {
                         0,
                         5,
                         record.blend_parameter,
+                        self.native_additive_coverage,
                     );
                 } else if sf == df {
                     if record.blend_parameter as u32 >= 256 {
@@ -209,7 +226,7 @@ impl RuntimeTraceApi {
                         }
                     }
                 } else {
-                    crate::bitmap_blend::blit_mode(
+                    crate::bitmap_blend::blit_mode_with_options(
                         &mut out,
                         df,
                         &image,
@@ -218,10 +235,11 @@ impl RuntimeTraceApi {
                         0,
                         1,
                         record.blend_parameter,
+                        self.native_additive_coverage,
                     );
                 }
             } else {
-                crate::bitmap_blend::blit_mode(
+                crate::bitmap_blend::blit_mode_with_options(
                     &mut out,
                     df,
                     &image,
@@ -230,6 +248,7 @@ impl RuntimeTraceApi {
                     0,
                     record.blend_mode,
                     record.blend_parameter,
+                    self.native_additive_coverage,
                 );
             }
         }
@@ -307,6 +326,59 @@ mod tests {
     use super::*;
     use ethornell_vm::{GraphApi, NativeCallFrame, NativeOpcode, Value};
     #[test]
+    fn backml_control_captures_selected_anchor_instead_of_base_zero() {
+        let manager = ResourceManager::open_game(env!("CARGO_MANIFEST_DIR")).unwrap();
+        let mut api = RuntimeTraceApi::new(manager);
+        api.screen_width = 4;
+        api.screen_height = 2;
+        api.store_runtime_bitmap(
+            100,
+            DecodedImage {
+                width: 4,
+                height: 2,
+                rgba: [100, 0, 0, 255].repeat(8),
+            },
+            1,
+        );
+        GraphApi::call_graph(
+            &mut api,
+            &mut NativeCallFrame::new(
+                NativeOpcode {
+                    group: 0x91,
+                    id: 0x40,
+                },
+                [2 << 16, 1 << 16, 100, 2 << 16, 1 << 16, 0, 65536, 65536, 0]
+                    .into_iter()
+                    .map(Value::Int)
+                    .collect(),
+            ),
+        )
+        .unwrap();
+        assert_eq!(api.graph_control_origin(0), ((2 << 16, 1 << 16), 0));
+        api.schedule_native_cdspobj_control(
+            0,
+            Some((2 << 16, 1 << 16)),
+            0,
+            0,
+            0,
+            Some(256),
+            1000,
+            1000,
+            0,
+            false,
+            0,
+            "test",
+        )
+        .unwrap();
+        let events = api.layer_animations.tick_native_object_controls(500);
+        api.apply_native_control_events(events);
+        let layer = api.graph91_multilayer_background.layers[0];
+        assert_eq!((layer.x_16_16, layer.y_16_16), (2 << 16, 1 << 16));
+        api.flush_native_backml();
+        assert_eq!(api.graph_images["runtime:backml:0"].rgba[0], 100);
+    }
+
+    #[test]
     fn backml_source_curve_changes_pixels_and_only_updates_the_selected_layer() {
         let manager = ResourceManager::open_game(env!("CARGO_MANIFEST_DIR")).unwrap();
         let mut api = RuntimeTraceApi::new(manager);
@@ -335,27 +407,30 @@ mod tests {
         call(&mut api, 0x91, 0x40, &[0, 0, 100, 0, 0, 0, 65536, 65536, 0]);
         call(&mut api, 0x91, 0x49, &[0, 4 * 65536, 4 * 65536]);
         call(&mut api, 0x90, 0x35, &[0, 128]);
-        let first_pixel = |api: &RuntimeTraceApi| api.graph_images["runtime:backml:0"].rgba[0];
+        let first_pixel = |api: &mut RuntimeTraceApi| {
+            api.flush_native_backml();
+            api.graph_images["runtime:backml:0"].rgba[0]
+        };
         assert_eq!(
-            first_pixel(&api),
+            first_pixel(&mut api),
             54,
             "legacy half-progress samples source (2,2)"
         );
         call(&mut api, 0x90, 0x38, &[0, 0x8e, 4, 123]);
         assert_eq!(
-            first_pixel(&api),
+            first_pixel(&mut api),
             27,
             "quadratic half-progress samples source (1,1)"
         );
         call(&mut api, 0x90, 0x38, &[0, 0x8e, 0, -1]);
         assert_eq!(
-            first_pixel(&api),
+            first_pixel(&mut api),
             54,
             "curve zero is linear; extra is ignored"
         );
         call(&mut api, 0x90, 0x38, &[0, 0x8e, 999, 0]);
         assert_eq!(
-            first_pixel(&api),
+            first_pixel(&mut api),
             54,
             "unknown selectors use the same linear fallback"
         );
@@ -409,23 +484,24 @@ mod tests {
         );
         call(&mut api, 0x90, 0x4c, &[1, 1]);
         call(&mut api, 0x91, 0x40, &[0, 0, 100, 0, 0, 0, 65536, 65536, 0]);
-        let image = |api: &RuntimeTraceApi| {
+        let image = |api: &mut RuntimeTraceApi| {
+            api.flush_native_backml();
             api.graph_images[&format!("runtime:backml:{}", api.current_graph_object.unwrap_or(0))]
                 .clone()
         };
-        assert_eq!(image(&api).rgba[0], 10);
+        assert_eq!(image(&mut api).rgba[0], 10);
         call(&mut api, 0x91, 0x49, &[0, 65536, 0]);
         call(&mut api, 0x90, 0x35, &[0, 256]);
-        assert_eq!(image(&api).rgba[0], 20);
+        assert_eq!(image(&mut api).rgba[0], 20);
         call(&mut api, 0x90, 0x32, &[0, 128]);
-        assert_eq!(image(&api).rgba[0], 10);
+        assert_eq!(image(&mut api).rgba[0], 10);
         assert_eq!(api.graph91_object_get_property(0, 2, 0).unwrap(), vec![128]);
         call(&mut api, 0x91, 0x46, &[1, 101, 0, 0]);
         call(&mut api, 0x91, 0x47, &[1, 0, 65536, 65536, 0]);
         call(&mut api, 0x91, 0x44, &[1, 2]);
         call(&mut api, 0x91, 0x45, &[1, 128]);
         call(&mut api, 0x91, 0x42, &[1, 1]);
-        assert_eq!(&image(&api).rgba[..4], &[10, 0, 50, 255]);
+        assert_eq!(&image(&mut api).rgba[..4], &[10, 0, 50, 255]);
         // Source binding is a generation, not a reusable public slot.
         api.store_runtime_bitmap(
             101,
@@ -437,7 +513,7 @@ mod tests {
             1,
         );
         api.refresh_native_backml();
-        assert_eq!(&image(&api).rgba[..4], &[10, 0, 0, 255]);
+        assert_eq!(&image(&mut api).rgba[..4], &[10, 0, 0, 255]);
         assert_eq!(
             api.graph_output_draw_items()
                 .iter()

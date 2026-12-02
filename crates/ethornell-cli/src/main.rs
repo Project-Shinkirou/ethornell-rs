@@ -32,7 +32,7 @@ struct Cli {
     /// the program), a folder dialog asks for one; a folder dropped on the
     /// program arrives here.
     game: Option<PathBuf>,
-    /// Display text: auto, cp932 (Shift-JIS), or gbk. Overrides ETHORNELL_TEXT_ENCODING.
+    /// BCS text encoding: sjis, gbk, or utf8. Overrides config.toml and ETHORNELL_TEXT_ENCODING.
     #[arg(long, global = true)]
     text_encoding: Option<ethornell_app::TextEncoding>,
 }
@@ -107,7 +107,7 @@ enum Command {
     Run {
         #[arg(long)]
         game: PathBuf,
-        #[arg(long)]
+        #[arg(long, help = "Trace every VM instruction while running the game")]
         trace: bool,
         #[arg(
             long,
@@ -220,6 +220,7 @@ enum Command {
         #[arg(long)]
         name: String,
     },
+    #[command(about = "Trace one BP program without the game event loop; use run --trace for gameplay")]
     VmTrace {
         #[arg(long)]
         game: PathBuf,
@@ -1776,17 +1777,20 @@ mod encoding_cli_tests {
     #[test]
     fn encoding_option_works_for_direct_launch_and_run() {
         for args in [
-            vec!["ethornell", "--text-encoding", "auto", "game"],
-            vec!["ethornell", "run", "--game", "game", "--text-encoding", "auto"],
-            vec!["ethornell", "--text-encoding", "auto", "run", "--game", "game"],
+            vec!["ethornell", "--text-encoding", "sjis", "game"],
+            vec!["ethornell", "run", "--game", "game", "--text-encoding", "sjis"],
+            vec!["ethornell", "--text-encoding", "sjis", "run", "--game", "game"],
         ] {
             assert_eq!(
                 Cli::try_parse_from(args).unwrap().text_encoding,
-                Some(TextEncoding::Auto),
+                Some(TextEncoding::ShiftJis),
             );
         }
         let cli = Cli::try_parse_from(["ethornell", "run", "--game", "game"]).unwrap();
-        assert_eq!(cli.text_encoding, None); // environment, then Auto
-        assert!(Cli::try_parse_from(["ethornell", "--text-encoding", "utf8", "game"]).is_err());
+        assert_eq!(cli.text_encoding, None); // environment, game configuration, then system default
+        assert_eq!(
+            Cli::try_parse_from(["ethornell", "--text-encoding", "utf8", "game"]).unwrap().text_encoding,
+            Some(TextEncoding::Utf8),
+        );
     }
 }

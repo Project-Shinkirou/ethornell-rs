@@ -167,6 +167,8 @@ pub(crate) struct MessagePage {
     origin_y: f32,
     /// The parsed, unwrapped text of every message drawn on the page.
     markup: ParsedMessageMarkup,
+    /// Full-message offsets, fixed before typewriter reveal (Itsusora 41F0E0).
+    line_offsets: Vec<f32>,
 }
 
 impl TextState {
@@ -320,20 +322,22 @@ impl RuntimeTraceApi {
                             color,
                         )
                         .is_some();
-                tracing::info!(
-                    target,
-                    x,
-                    y,
-                    size,
-                    spacing,
-                    horizontal_scale,
-                    style_mode = ?(args.len() == 15).then(|| value_to_i32(&args[0])),
-                    packed_color = format_args!("0x{packed_color:06X}"),
-                    rasterized,
-                    pixel_stats = ?self.graph_bitmap_pixel_stats(target),
-                    text = %normalized,
-                    "GraphDrawBitmapText"
-                );
+                if tracing::enabled!(tracing::Level::INFO) {
+                    tracing::info!(
+                        target,
+                        x,
+                        y,
+                        size,
+                        spacing,
+                        horizontal_scale,
+                        style_mode = ?(args.len() == 15).then(|| value_to_i32(&args[0])),
+                        packed_color = format_args!("0x{packed_color:06X}"),
+                        rasterized,
+                        pixel_stats = ?self.graph_bitmap_pixel_stats(target),
+                        text = %normalized,
+                        "GraphDrawBitmapText"
+                    );
+                }
                 self.trace_graph(format!(
                     "draw text into bitmap #{target} at ({x},{y}) rasterized={rasterized} {normalized:?}"
                 ));
@@ -373,13 +377,14 @@ impl RuntimeTraceApi {
         kinsoku: bool,
         color: [f32; 4],
         shadow: Option<crate::snapshot::TextShadow>,
+        font: i32,
+        encoding: Option<&'static encoding_rs::Encoding>,
     ) -> Option<(i32, (i32, i32))> {
         let link_color = (self.system92_text_render_override != -1)
             .then(|| (self.system92_text_render_override as u32) & 0x00ff_ffff);
-        let parsed = parse_message_markup_with(
-            raw_text,
-            &mut self.graph_defaults.ruby_registry,
-            link_color,
+        let parsed = crate::text_anim::parse_message_markup_for_encoding(
+            raw_text,&mut self.graph_defaults.ruby_registry,link_color,
+            self.bp_profile==ethornell_vm::NativeAbiProfile::ModernFused, encoding,
         );
         let mut image = self.graph_bitmap_image(bitmap)?;
         let params = crate::text_layout::LayoutParams {
@@ -392,9 +397,17 @@ impl RuntimeTraceApi {
             kinsoku,
             indent_brackets: self.graph_defaults.text_layout.mode_flag != 0,
         };
-        let layout = crate::text_layout::layout_text(&parsed.text, &params, &|ch| {
-            crate::snapshot::glyph_advance(self.text_font(), ch, size, horizontal_scale)
-        });
+        let transform = self.named_font_transform_for_id(font);
+        let advance = transform.map_or(0.0, |t| t.advance_adjustment(size));
+        let style_of=|index:usize|parsed.style_spans.iter().find(|span|span.start_char<=index&&index<span.end_char).map(|span|span.style).unwrap_or_default();
+        let size_of=|index:usize|style_of(index).font_size.map_or(size,|n|n as f32);
+        let width_of=|index:usize|horizontal_scale*(1u32<<style_of(index).width_power) as f32;
+        let capture=self.graph_config.text_global_properties.get(&0x8000_0009).copied().unwrap_or(0)!=0;
+        let (layout,line_heights) = crate::text_layout::layout_text_variable(&parsed.text, &params, &|index,ch| {
+            let height=size_of(index);
+            let extra=transform.map_or(advance,|t|t.advance_adjustment(height));
+            (crate::snapshot::glyph_advance(ch,height,width_of(index))+extra).max(0.0)
+        },&size_of,&parsed.line_metrics,capture);
         let spans = parsed.style_spans.clone();
         let color_of = move |index: usize| {
             spans
@@ -411,15 +424,16 @@ impl RuntimeTraceApi {
                 })
         };
         let format = self.bitmap_formats.get(&bitmap).copied().unwrap_or(2);
-        crate::snapshot::rasterize_placed_glyph_records(
+        crate::snapshot::rasterize_styled_glyph_records(
             &mut image,
-            self.text_font(),
             format,
             &layout.glyphs,
             size,
             color,
             &color_of,
             shadow,
+            transform,
+            &|index| {let style=style_of(index);(size_of(index),width_of(index)/100.,style.bold,style.italic)},
         );
         // `<l>` fragments feed Graph92:9E with the position the layout gave
         // the first glyph of each link.
@@ -430,6 +444,7 @@ impl RuntimeTraceApi {
                 let first = layout.glyphs.iter().find(|g| g.index >= link.start_char)?;
                 Some(ethornell_vm::System92TextFragmentRecord {
                     text: link.text.clone(),
+                    encoding: link.encoding,
                     x: first.x.round() as i32,
                     y: first.y.round() as i32,
                 })
@@ -439,7 +454,13 @@ impl RuntimeTraceApi {
             return None;
         }
         self.clear_bitmap_text(bitmap);
-        Some((layout.lines, (layout.end_x.round() as i32, layout.end_y.round() as i32)))
+        // 1.687 140074BC0 / 140077950: optional line-height capture
+        // returns a token instead of the line count. 92:94 can query its
+        // size without consuming it, then copy and remove the DWORDs.
+        let result = if capture {
+            self.store_line_height_record(line_heights)
+        } else {layout.lines};
+        Some((result, (layout.end_x.round() as i32, layout.end_y.round() as i32)))
     }
 
     /// `Graph91:9C` / `Graph91:9D` (`sub_484A30`, `sub_484C40`): draw markup text
@@ -501,6 +522,8 @@ impl RuntimeTraceApi {
                     at(1),
                     at(2) != 0,
                     color,
+                    None,
+                    font,
                     None,
                 )
                 .map_or(x, |(_, (end_x, _))| end_x),
@@ -1185,6 +1208,7 @@ impl RuntimeTraceApi {
         &mut self,
         window: i32,
         text: &str,
+        encoding: Option<&'static encoding_rs::Encoding>,
     ) -> (TextState, ParsedMessageMarkup, usize) {
         let text = match text.rfind('\x0c') {
             Some(page_feed) => {
@@ -1197,8 +1221,10 @@ impl RuntimeTraceApi {
         // `92:9F` stores dword_507650; -1 leaves link glyphs uncoloured.
         let link_color = (self.system92_text_render_override != -1)
             .then(|| (self.system92_text_render_override as u32) & 0x00ff_ffff);
-        let next =
-            parse_message_markup_with(text, &mut self.graph_defaults.ruby_registry, link_color);
+        let next = crate::text_anim::parse_message_markup_for_encoding(
+            text, &mut self.graph_defaults.ruby_registry, link_color,
+            self.bp_profile == ethornell_vm::NativeAbiProfile::ModernFused, encoding,
+        );
         let (page_chars, markup) = match self.message_pages.get(&window) {
             Some(page) => {
                 // window_text_state measured the room from the cursor; the
@@ -1214,22 +1240,127 @@ impl RuntimeTraceApi {
             }
             None => (0, next),
         };
-        let (parsed, map) = wrap_parsed_message(self.text_font(), markup.clone(), &state);
+        let (parsed, map) = wrap_parsed_message(markup.clone(), &state);
         self.system92_text_fragment_records = link_fragment_records(&parsed, &state);
         let committed_chars = map.get(page_chars).copied().unwrap_or_default();
-        let (cursor_x, cursor_y) = message_end_cursor(self.text_font(), &parsed.text, &state);
+        let line_offsets = self.message_line_offsets(window, &parsed.text, &state);
+        let (mut cursor_x, cursor_y) = message_end_cursor(&parsed.text, &state);
+        if cursor_x > state.x as i32 {
+            cursor_x = cursor_x.saturating_add(line_offsets.last().copied().unwrap_or(0.0) as i32);
+        }
         let cursor = self.surface_text_states.entry(window).or_default();
         cursor.cursor_x = cursor_x;
         cursor.cursor_y = cursor_y;
+        if !parsed.text.is_empty() {
+            cursor.last_text_extent = cursor_x.wrapping_sub(state.x as i32);
+        }
         self.message_pages.insert(
             window,
             MessagePage {
                 origin_x: state.x,
                 origin_y: state.y,
                 markup,
+                line_offsets,
             },
         );
         (state, parsed, committed_chars)
+    }
+
+    /// CProcDspMsgEx::Align (Itsusora 1.66, 41F0E0): align each completed
+    /// line using its inclusive right edge, the end-cell reservation and
+    /// shadow displacement. Measure the whole message, never its reveal prefix.
+    fn message_line_offsets(&self, window: i32, text: &str, state: &TextState) -> Vec<f32> {
+        let Some(surface) = self.graph_surfaces.get(&window) else {
+            return Vec::new();
+        };
+        let cursor = self
+            .surface_text_states
+            .get(&window)
+            .copied()
+            .unwrap_or_default();
+        if cursor.text_layout_mode == 0 || surface.message_variant != 0 {
+            return Vec::new();
+        }
+        let shadow_x = cursor.message_style.map_or(0, |s| s.alignment_dx);
+        text.split('\n')
+            .map(|line| {
+                let width: f32 = line
+                    .chars()
+                    .map(|ch| crate::snapshot::glyph_advance(ch, state.font_size, 100.0))
+                    .sum();
+                let right = state.x as i32 + width.round() as i32 - 1;
+                let reserve = if cursor.alignment_reserve_cell && right < surface.valid_right {
+                    state.font_size as i32
+                } else {
+                    0
+                };
+                let remaining = shadow_x + surface.valid_right - right;
+                if cursor.text_layout_mode == 1 {
+                    ((remaining - reserve - self.graph_defaults.text_layout.boundary_offset) >> 1)
+                        as f32
+                } else {
+                    (remaining - self.graph_defaults.text_layout.layout_advance) as f32
+                }
+            })
+            .collect()
+    }
+
+    /// Both GPU presentation and CPU captures consume these same per-line
+    /// runs. Keep colours, ruby and character indices after splitting a page.
+    pub(crate) fn presentation_text_nodes<'a>(
+        &self,
+        node: &'a RuntimeTextNode,
+    ) -> Vec<std::borrow::Cow<'a, RuntimeTextNode>> {
+        use std::borrow::Cow;
+        let Some(page) = node
+            .target_surface
+            .and_then(|id| self.message_pages.get(&id))
+            .filter(|p| !p.line_offsets.is_empty() && p.origin_x == node.x && p.origin_y == node.y)
+        else {
+            return vec![Cow::Borrowed(node)];
+        };
+        let layout = self.formatted_text_layout(node);
+        let mut start = 0;
+        node.text
+            .split('\n')
+            .enumerate()
+            .map(|(row, text)| {
+                let end = start + text.chars().count();
+                let mut line = node.clone();
+                line.text = text.to_owned();
+                line.x += page.line_offsets.get(row).copied().unwrap_or_default();
+                line.ruby_spans = node
+                    .ruby_spans
+                    .iter()
+                    .filter_map(|span| {
+                        (span.start_char >= start && span.end_char <= end).then(|| {
+                            RuntimeRubySpan {
+                                start_char: span.start_char - start,
+                                end_char: span.end_char - start,
+                                reading: span.reading.clone(),
+                            }
+                        })
+                    })
+                    .collect();
+                line.style_spans = node
+                    .style_spans
+                    .iter()
+                    .filter_map(|span| {
+                        let a = span.start_char.max(start);
+                        let b = span.end_char.min(end);
+                        (a < b).then(|| RuntimeTextStyleSpan {
+                            start_char: a - start,
+                            end_char: b - start,
+                            style: span.style,
+                        })
+                    })
+                    .collect();
+                line.y += row as f32 * layout.line_height + layout.body_y_offset
+                    - self.formatted_text_layout(&line).body_y_offset;
+                start = end + 1;
+                Cow::Owned(line)
+            })
+            .collect()
     }
 
     /// Parse and wrap one message against the process-wide ruby registry.
@@ -1245,8 +1376,12 @@ impl RuntimeTraceApi {
         // `92:9F` stores dword_507650; -1 leaves link glyphs uncoloured.
         let link_color = (self.system92_text_render_override != -1)
             .then(|| (self.system92_text_render_override as u32) & 0x00ff_ffff);
-        let parsed = parse_message_markup_with(text, &mut self.graph_defaults.ruby_registry, link_color);
-        let parsed = wrap_parsed_message(self.text_font(), parsed, state).0;
+        let parsed = parse_and_wrap_with_registry(
+            text,
+            state,
+            &mut self.graph_defaults.ruby_registry,
+            link_color,
+        );
         self.system92_text_fragment_records = link_fragment_records(&parsed, state);
         parsed
     }
@@ -1290,8 +1425,13 @@ impl RuntimeTraceApi {
     /// are. So it joins the window's page: a message or another draw after
     /// it continues after it, and Graph92:8E or a page feed clears it with
     /// the rest of the page. Returns the text drawn, as laid out on the page.
-    pub(crate) fn draw_window_text_at_once(&mut self, window: i32, text: &str) -> String {
-        let (state, parsed, committed_chars) = self.continue_message_page(window, text);
+    pub(crate) fn draw_window_text_at_once(
+        &mut self,
+        window: i32,
+        text: &str,
+        encoding: Option<&'static encoding_rs::Encoding>,
+    ) -> String {
+        let (state, parsed, committed_chars) = self.continue_message_page(window, text, encoding);
         let drawn = parsed.text.chars().skip(committed_chars).collect();
         let page_chars = parsed.text.chars().count();
         self.native_message_surface_target = Some(window);
@@ -1305,13 +1445,118 @@ impl RuntimeTraceApi {
         drawn
     }
 
+    /// Immediate window text shared by Graph91:91/93 and Graph92:91. A
+    /// control-only string still belongs to the window page and advances its
+    /// cursor; it must never replace the page with a screen-space text node.
+    pub(crate) fn draw_formatted_window_text(
+        &mut self,
+        target: i32,
+        text: &str,
+        encoding: Option<&'static encoding_rs::Encoding>,
+    ) {
+        let state = self.window_text_state(Some(target));
+        if !text.is_empty() {
+            // sub_486500 and the message procedure both enter
+            // sub_42B710, so direct formatted draws must preserve the
+            // same ruby spans and kinsoku wrapping as 92:90.
+            if self.graph_surfaces.contains_key(&target)
+                && self.message_text_node_is_free_for(target)
+            {
+                // Into the window's text bitmap, at its cursor, as
+                // a message draws. It is laid out on the window's
+                // page: from a cursor in mid-line it goes on to the
+                // window's right edge and wraps to its left edge.
+                let drawn = self.draw_window_text_at_once(target, text, encoding);
+                self.surface_text_buffers
+                    .entry(target)
+                    .or_default()
+                    .push_str(&drawn);
+            } else {
+                let parsed = parse_and_wrap_styled_message(text, &state);
+                self.surface_text_buffers
+                    .entry(target)
+                    .or_default()
+                    .push_str(&parsed.text);
+                let x = state.x;
+                let y = state.y;
+                // The window composes this text into its own
+                // surface, so it is drawn at the window's priority,
+                // as a 92:90 message is. The handle is not a
+                // priority: 0xB0000000 put the text under the whole
+                // scene.
+                let z = self
+                    .graph_surfaces
+                    .get(&target)
+                    .map(|surface| surface.z)
+                    .unwrap_or(target);
+                self.store_bitmap_text_run(
+                    target,
+                    RuntimeTextNode {
+                        text: parsed.text.clone(),
+                        enabled: true,
+                        owner_object: Some(target),
+                        screen_attached: false,
+                        target_surface: Some(target),
+                        x,
+                        y,
+                        size: state.font_size,
+                        line_height: state.line_height,
+                        formatted_layout: true,
+                        color: state.color,
+                        z,
+                        ruby_spans: parsed.ruby_spans,
+                        style_spans: parsed.style_spans,
+                    },
+                );
+            }
+        }
+    }
+
+    /// H2O 453020/4531A0 -> 43C7F0 -> 42ED00 -> 41BB70: the older
+    /// immediate calls use their RGB operand and the global shadow record;
+    /// 91:93's extra source operand 3 suppresses that shadow when nonzero.
+    pub(crate) fn draw_legacy_window_text(
+        &mut self,
+        target: i32,
+        text: &str,
+        rgb: i32,
+        no_shadow: bool,
+    ) {
+        if text.is_empty() {
+            return;
+        }
+        let size = self.window_text_state(Some(target)).font_size as i32;
+        let shadow = if no_shadow {
+            None
+        } else {
+            self.graph_defaults.shadow_parameters()
+        };
+        let style = shadow.map_or([0; 5], |(x, y, alpha)| [1, x, y, 0, alpha]);
+        self.surface_text_states
+            .entry(target)
+            .or_default()
+            .message_style = Some(crate::graph_defaults::MessageTextStyle::from_operands(
+            rgb, style, size,
+        ));
+        self.draw_formatted_window_text(target, text, None);
+    }
+
     pub(crate) fn start_native_message(
         &mut self,
         text: String,
         target_surface: Option<i32>,
     ) -> i32 {
+        self.start_native_message_with_encoding(text, target_surface, None)
+    }
+
+    pub(crate) fn start_native_message_with_encoding(
+        &mut self,
+        text: String,
+        target_surface: Option<i32>,
+        encoding: Option<&'static encoding_rs::Encoding>,
+    ) -> i32 {
         let (state, parsed, committed_chars) = match target_surface {
-            Some(window) => self.continue_message_page(window, &text),
+            Some(window) => self.continue_message_page(window, &text, encoding),
             None => {
                 let state = self.window_text_state(None);
                 let parsed = self.parse_message_with_registry(&text, &state);
@@ -1574,11 +1819,13 @@ impl RuntimeTraceApi {
         let last = lines.last().copied().unwrap_or_default();
         let advance = last
             .chars()
-            .map(|ch| crate::snapshot::glyph_advance(self.text_font(), ch, node.size, 100.0))
+            .map(|ch| crate::snapshot::glyph_advance(ch, node.size, 100.0))
             .sum::<f32>();
+        let aligned_x = node.target_surface.and_then(|w| self.message_pages.get(&w))
+            .and_then(|page| page.line_offsets.get(lines.len() - 1)).copied().unwrap_or_default();
         Some(MessageTextEnd {
             window,
-            x: node.x + advance,
+            x: node.x + aligned_x + advance,
             y: node.y + layout.body_y_offset + (lines.len() - 1) as f32 * layout.line_height,
             line_start_x: node.x,
             line_height: layout.line_height,
@@ -1811,7 +2058,6 @@ impl RuntimeTraceApi {
 
     fn apply_text_to_node(&mut self, target: i32, text: String) {
         let state = self.text_state.clone();
-        let font = self.text_font().cloned();
         let node = self
             .text_nodes
             .entry(target)
@@ -1836,7 +2082,7 @@ impl RuntimeTraceApi {
             node.enabled = true;
             return;
         }
-        node.text = wrap_text_to_state(font.as_ref(), &text, &state);
+        node.text = wrap_text_to_state(&text, &state);
         node.enabled = true;
         node.x = if state.x > 0.0 { state.x } else { 36.0 };
         node.y = if state.y > 0.0 { state.y } else { 520.0 };
@@ -2217,45 +2463,42 @@ impl RuntimeTraceApi {
     }
 }
 
-pub(crate) fn wrap_text_to_state(font: Option<&ab_glyph::FontArc>, text: &str, state: &TextState) -> String {
-    wrap_text_to_state_with_map(font, text, &[], state).0
+pub(crate) fn wrap_text_to_state(text: &str, state: &TextState) -> String {
+    wrap_text_to_state_with_map(text, &[], state).0
 }
 
 pub(crate) fn parse_and_wrap_message(
-    font: Option<&ab_glyph::FontArc>,
     text: &str,
     state: &TextState,
 ) -> (String, Vec<RuntimeRubySpan>) {
-    let parsed = parse_and_wrap_styled_message(font, text, state);
+    let parsed = parse_and_wrap_styled_message(text, state);
     (parsed.text, parsed.ruby_spans)
 }
 
-pub(crate) fn parse_and_wrap_styled_message(font: Option<&ab_glyph::FontArc>, text: &str, state: &TextState) -> ParsedMessageMarkup {
-    parse_and_wrap_with_registry(font, text, state, &mut RubyRegistry::default(), None)
+pub(crate) fn parse_and_wrap_styled_message(text: &str, state: &TextState) -> ParsedMessageMarkup {
+    parse_and_wrap_with_registry(text, state, &mut RubyRegistry::default(), None)
 }
 
 /// Parse message markup against the process-wide ruby registry, then wrap.
 /// Every character index the parser produced is remapped through the wrap so
 /// ruby, style, link and timeline records stay attached to their glyphs.
 pub(crate) fn parse_and_wrap_with_registry(
-    font: Option<&ab_glyph::FontArc>,
     text: &str,
     state: &TextState,
     registry: &mut RubyRegistry,
     link_color: Option<u32>,
 ) -> ParsedMessageMarkup {
     let parsed = parse_message_markup_with(text, registry, link_color);
-    wrap_parsed_message(font, parsed, state).0
+    wrap_parsed_message(parsed, state).0
 }
 
 /// Wrap parsed message text to the window. Returns the map from each
 /// character index of the parsed text to its index in the wrapped text.
 fn wrap_parsed_message(
-    font: Option<&ab_glyph::FontArc>,
     parsed: ParsedMessageMarkup,
     state: &TextState,
 ) -> (ParsedMessageMarkup, Vec<usize>) {
-    let (wrapped, map) = wrap_text_to_state_with_map(font, &parsed.text, &parsed.ruby_spans, state);
+    let (wrapped, map) = wrap_text_to_state_with_map(&parsed.text, &parsed.ruby_spans, state);
     let ruby_spans = parsed
         .ruby_spans
         .into_iter()
@@ -2288,6 +2531,7 @@ fn wrap_parsed_message(
                 start_char: *map.get(span.start_char)?,
                 end_char: *map.get(span.end_char)?,
                 text: span.text,
+                encoding: span.encoding,
             })
         })
         .collect();
@@ -2311,12 +2555,14 @@ fn wrap_parsed_message(
             },
         })
         .collect();
+    let line_metrics=parsed.line_metrics.into_iter().map(|(at,set,size)|(remap(at),set,size)).collect();
     let wrapped = ParsedMessageMarkup {
         text: wrapped,
         ruby_spans,
         style_spans,
         link_spans,
         timeline,
+        line_metrics,
     };
     (wrapped, map)
 }
@@ -2333,6 +2579,7 @@ fn append_message_markup(
         ..page.clone()
     };
     out.text.push_str(&next.text);
+    out.line_metrics.extend(next.line_metrics.iter().map(|&(at,set,size)|(at+offset,set,size)));
     out.ruby_spans
         .extend(next.ruby_spans.into_iter().map(|span| RuntimeRubySpan {
             start_char: span.start_char + offset,
@@ -2353,6 +2600,7 @@ fn append_message_markup(
             start_char: span.start_char + offset,
             end_char: span.end_char + offset,
             text: span.text,
+            encoding: span.encoding,
         }));
     out.timeline = next
         .timeline
@@ -2378,13 +2626,13 @@ fn append_message_markup(
 
 /// Where the text cursor stands after `text` (wrapped) is drawn from the
 /// state's origin, measured with the advances text is drawn with.
-fn message_end_cursor(font: Option<&ab_glyph::FontArc>, text: &str, state: &TextState) -> (i32, i32) {
+fn message_end_cursor(text: &str, state: &TextState) -> (i32, i32) {
     let row = text.matches('\n').count();
     let last_line = text.rsplit('\n').next().unwrap_or_default();
     let size = state.font_size.max(1.0);
     let advance: f32 = last_line
         .chars()
-        .map(|ch| crate::snapshot::glyph_advance(font, ch, size, 100.0))
+        .map(|ch| crate::snapshot::glyph_advance(ch, size, 100.0))
         .sum();
     (
         (state.x + advance).round() as i32,
@@ -2415,6 +2663,7 @@ fn link_fragment_records(
                 .sum();
             ethornell_vm::System92TextFragmentRecord {
                 text: span.text.clone(),
+                encoding: span.encoding,
                 x: (state.x + advance).round() as i32,
                 y: (state.y + row as f32 * state.line_height).round() as i32,
             }
@@ -2434,14 +2683,13 @@ fn link_fragment_records(
 /// never starts a new line: it stays at the end of the line it follows. A
 /// word longer than a whole line breaks by glyph.
 fn wrap_text_to_state_with_map(
-    font: Option<&ab_glyph::FontArc>,
     text: &str,
     protected_spans: &[RuntimeRubySpan],
     state: &TextState,
 ) -> (String, Vec<usize>) {
     let size = state.font_size.max(1.0);
     let bound = state.width.max(120.0);
-    let advance = |ch: char| crate::snapshot::glyph_advance(font, ch, size, 100.0);
+    let advance = |ch: char| crate::snapshot::glyph_advance(ch, size, 100.0);
     let max_lines = ((state.height.max(state.line_height) / state.line_height.max(1.0)).floor()
         as usize)
         .max(1);
@@ -2651,26 +2899,26 @@ mod tests {
         // Wonderful Everyday's message window moves a word that doesn't fit
         // to the next line; it was cut after its first letters.
         assert_eq!(
-            wrap_text_to_state(None, "aaaa bbbb cccc dd eeeeee ff", &latin_text_state()),
+            wrap_text_to_state("aaaa bbbb cccc dd eeeeee ff", &latin_text_state()),
             "aaaa bbbb cccc dd \neeeeee ff"
         );
         // A word must end one font height (20 px) before the edge...
         assert_eq!(
-            wrap_text_to_state(None, "aaaa bbbb cccc dddd eeee", &latin_text_state()),
+            wrap_text_to_state("aaaa bbbb cccc dddd eeee", &latin_text_state()),
             "aaaa bbbb cccc \ndddd eeee"
         );
         assert_eq!(
-            wrap_text_to_state(None, "aaaa bbbb cccc ddd eeee", &latin_text_state()),
+            wrap_text_to_state("aaaa bbbb cccc ddd eeee", &latin_text_state()),
             "aaaa bbbb cccc ddd \neeee"
         );
         // ...unless it ends in hanging punctuation.
         assert_eq!(
-            wrap_text_to_state(None, "aaaa bbbb cccc dddd! eeee", &latin_text_state()),
+            wrap_text_to_state("aaaa bbbb cccc dddd! eeee", &latin_text_state()),
             "aaaa bbbb cccc dddd! \neeee"
         );
         // Apostrophes and punctuation belong to their word.
         assert_eq!(
-            wrap_text_to_state(None, "aaaa bbbb cccc dd ee\u{2019}e.", &latin_text_state()),
+            wrap_text_to_state("aaaa bbbb cccc dd ee\u{2019}e.", &latin_text_state()),
             "aaaa bbbb cccc dd \nee\u{2019}e."
         );
     }
@@ -2692,17 +2940,17 @@ mod tests {
         let first = format!("aaaa{}", " aaaa".repeat(14));
         assert_eq!(first.len(), 74);
         assert_eq!(
-            wrap_text_to_state(None, &format!("{first} bbbb cc dddddd."), &state),
+            wrap_text_to_state(&format!("{first} bbbb cc dddddd."), &state),
             format!("{first} \nbbbb cc dddddd.")
         );
         let single = format!("{first} bbb");
-        assert_eq!(wrap_text_to_state(None, &single, &state), single);
+        assert_eq!(wrap_text_to_state(&single, &state), single);
     }
 
     #[test]
     fn a_word_longer_than_a_line_wraps_by_glyph() {
         assert_eq!(
-            wrap_text_to_state(None, &"a".repeat(25), &latin_text_state()),
+            wrap_text_to_state(&"a".repeat(25), &latin_text_state()),
             format!("{}\n{}", "a".repeat(20), "a".repeat(5))
         );
     }
@@ -2710,7 +2958,7 @@ mod tests {
     #[test]
     fn wrapping_keeps_target_line_start_punctuation_with_its_predecessor() {
         assert_eq!(
-            wrap_text_to_state(None, "甲乙丙丁戊己庚辛。壬", &narrow_text_state()),
+            wrap_text_to_state("甲乙丙丁戊己庚辛。壬", &narrow_text_state()),
             "甲乙丙丁戊己庚\n辛。壬"
         );
     }
@@ -2718,7 +2966,7 @@ mod tests {
     #[test]
     fn wrapping_does_not_leave_an_opening_bracket_at_line_end() {
         assert_eq!(
-            wrap_text_to_state(None, "甲乙丙丁戊己庚「辛壬", &narrow_text_state()),
+            wrap_text_to_state("甲乙丙丁戊己庚「辛壬", &narrow_text_state()),
             "甲乙丙丁戊己庚\n「辛壬"
         );
     }
@@ -2726,7 +2974,7 @@ mod tests {
     #[test]
     fn wrapping_moves_a_ruby_base_as_one_target_text_fragment() {
         let (text, spans) =
-            parse_and_wrap_message(None, "甲乙丙丁戊己庚<Rしんじん>辛壬</R>癸", &narrow_text_state());
+            parse_and_wrap_message("甲乙丙丁戊己庚<Rしんじん>辛壬</R>癸", &narrow_text_state());
         assert_eq!(text, "甲乙丙丁戊己庚\n辛壬癸");
         assert_eq!(spans.len(), 1);
         assert_eq!((spans[0].start_char, spans[0].end_char), (8, 10));
@@ -2736,7 +2984,7 @@ mod tests {
     #[test]
     fn wrapping_remaps_target_style_spans_across_inserted_newlines() {
         let parsed =
-            parse_and_wrap_styled_message(None, "甲乙丙丁戊己庚<b>辛壬</b>癸", &narrow_text_state());
+            parse_and_wrap_styled_message("甲乙丙丁戊己庚<b>辛壬</b>癸", &narrow_text_state());
         assert_eq!(parsed.text, "甲乙丙丁戊己庚辛\n壬癸");
         assert_eq!(parsed.style_spans.len(), 1);
         assert_eq!(
@@ -2753,10 +3001,12 @@ mod tests {
     fn registry_ruby_wraps_as_one_fragment_like_a_tag_ruby() {
         let mut registry = RubyRegistry::default();
         registry.register("辛壬", "しんじん", false);
-        let parsed = parse_and_wrap_with_registry(None, "甲乙丙丁戊己庚辛壬癸",
-        &narrow_text_state(),
-        &mut registry,
-        None,);
+        let parsed = parse_and_wrap_with_registry(
+            "甲乙丙丁戊己庚辛壬癸",
+            &narrow_text_state(),
+            &mut registry,
+            None,
+        );
         assert_eq!(parsed.text, "甲乙丙丁戊己庚\n辛壬癸");
         assert_eq!(parsed.ruby_spans.len(), 1);
         assert_eq!(
@@ -2770,10 +3020,12 @@ mod tests {
 
     #[test]
     fn wrapping_remaps_link_and_timeline_records_across_inserted_newlines() {
-        let parsed = parse_and_wrap_with_registry(None, "甲乙丙丁戊己庚<t 3><l>辛壬</l><ev 5>癸",
-        &narrow_text_state(),
-        &mut RubyRegistry::default(),
-        None,);
+        let parsed = parse_and_wrap_with_registry(
+            "甲乙丙丁戊己庚<t 3><l>辛壬</l><ev 5>癸",
+            &narrow_text_state(),
+            &mut RubyRegistry::default(),
+            None,
+        );
         assert_eq!(parsed.text, "甲乙丙丁戊己庚辛\n壬癸");
         assert_eq!(
             (

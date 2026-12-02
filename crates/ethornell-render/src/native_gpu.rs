@@ -1,6 +1,6 @@
 //! Native GPU command submission. Switch/deko3d and Vita/GXM implement this
 //! synchronous command ABI; no framebuffer is composited or scaled on the CPU.
-use crate::{FontProvider, TextureId, shared::*};
+use crate::{FontFallback, FontProvider, TextureId, shared::*};
 use ab_glyph::FontArc;
 use ethornell_core::{EthornellError, Result};
 use ethornell_image::DecodedImage;
@@ -57,6 +57,8 @@ pub struct Renderer<'w> {
     gpu: NativeGpu,
     textures: BTreeMap<TextureId, Texture>,
     text_cache: BTreeMap<TextKey, TextureHandle>,
+    #[cfg(target_os = "vita")]
+    glyph_cache: GlyphBitmapCache,
     next: TextureId,
     font: FontArc,
     commands: Vec<RenderCommand>,
@@ -165,6 +167,8 @@ impl Renderer<'static> {
             gpu,
             textures: BTreeMap::new(),
             text_cache: BTreeMap::new(),
+            #[cfg(target_os = "vita")]
+            glyph_cache: GlyphBitmapCache::default(),
             next: 1,
             font,
             commands: Vec::new(),
@@ -245,7 +249,36 @@ impl Renderer<'_> {
                 native,
                 width: image.width,
                 height: image.height,
-                opaque: image.rgba.chunks_exact(4).all(|p| p[3] == 255),
+                opaque: image.rgba.as_chunks::<4>().0.iter().all(|p| p[3] == 255),
+            },
+        );
+        Ok(TextureHandle {
+            id,
+            width: image.width,
+            height: image.height,
+        })
+    }
+    pub fn insert_opaque_rgba(&mut self, image: &DecodedImage) -> Result<TextureHandle> {
+        validate_rgba(image)?;
+        let native = unsafe { (self.gpu.create)(image.width, image.height, image.rgba.as_ptr()) };
+        if native == 0 {
+            return Err(EthornellError::Other(format!(
+                "native GPU texture allocation failed: {}x{} RGBA",
+                image.width, image.height,
+            )));
+        }
+        let id = self.next;
+        self.next = self
+            .next
+            .checked_add(1)
+            .ok_or_else(|| EthornellError::Other("texture IDs exhausted".into()))?;
+        self.textures.insert(
+            id,
+            Texture {
+                native,
+                width: image.width,
+                height: image.height,
+                opaque: true,
             },
         );
         Ok(TextureHandle {
@@ -266,11 +299,31 @@ impl Renderer<'_> {
                     unsafe { (self.gpu.update)(t.native, t.width, t.height, image.rgba.as_ptr()) },
                     "texture upload",
                 )?;
-                t.opaque = image.rgba.chunks_exact(4).all(|p| p[3] == 255);
+                t.opaque = image.rgba.as_chunks::<4>().0.iter().all(|p| p[3] == 255);
                 return Ok(handle.clone());
             }
         }
         let replacement = self.insert_rgba(image)?;
+        self.remove_texture(handle.id);
+        Ok(replacement)
+    }
+    pub fn update_opaque_rgba(
+        &mut self,
+        handle: &TextureHandle,
+        image: &DecodedImage,
+    ) -> Result<TextureHandle> {
+        validate_rgba(image)?;
+        if let Some(t) = self.textures.get_mut(&handle.id) {
+            if (t.width, t.height) == (image.width, image.height) {
+                check(
+                    unsafe { (self.gpu.update)(t.native, t.width, t.height, image.rgba.as_ptr()) },
+                    "texture upload",
+                )?;
+                t.opaque = true;
+                return Ok(handle.clone());
+            }
+        }
+        let replacement = self.insert_opaque_rgba(image)?;
         self.remove_texture(handle.id);
         Ok(replacement)
     }
@@ -437,8 +490,19 @@ impl Renderer<'_> {
                 let texture = if let Some(t) = self.text_cache.get(&key) {
                     t.clone()
                 } else {
-                    let mut img =
-                        rasterize_text(&self.font, &text, size, line_height, color, &styles);
+                    let mut img = rasterize_text_with_cache(
+                        &self.font,
+                        &FontFallback::default(),
+                        &text,
+                        size,
+                        line_height,
+                        color,
+                        &styles,
+                        #[cfg(target_os = "vita")]
+                        Some(&mut self.glyph_cache),
+                        #[cfg(not(target_os = "vita"))]
+                        None,
+                    );
                     if let Some(glow) = glow {
                         img = apply_text_glow(&img, glow);
                     }

@@ -2,13 +2,17 @@ use crate::{
     RuntimeTraceApi,
     graph::{RuntimeGraphDrawItem, RuntimeGraphLayer},
 };
-use ab_glyph::{Font, FontArc, PxScale, ScaleFont, point};
-use ethornell_core::{EthornellError, Result, composite_native_rgba};
+use ab_glyph::{Font, FontArc, PxScale, point};
+use ethornell_core::{
+    EthornellError, NativeBlendPath, Result, classify_native_blend, composite_native_rgba,
+};
 use ethornell_image::{DecodedImage, write_rgba_png};
-use std::path::Path;
+use ethornell_render::{FontFallback, FontProvider, ResolvedGlyph};
+use std::{borrow::Cow, path::Path};
 
 thread_local! {
     static SESSION_FONT: std::cell::RefCell<Option<FontArc>> = const { std::cell::RefCell::new(None) };
+    static SESSION_FONT_FALLBACK: std::cell::RefCell<Option<FontFallback>> = const { std::cell::RefCell::new(None) };
     static MISSING_GLYPHS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     static RASTER_ERROR: std::cell::RefCell<Option<String>> = const { std::cell::RefCell::new(None) };
 }
@@ -21,7 +25,7 @@ pub(crate) fn take_raster_error() -> Option<String> {
     RASTER_ERROR.with(|error| error.borrow_mut().take())
 }
 
-fn record_raster_error(message: impl Into<String>) {
+pub(super) fn record_raster_error(message: impl Into<String>) {
     RASTER_ERROR.with(|error| {
         let mut error = error.borrow_mut();
         if error.is_none() {
@@ -30,21 +34,21 @@ fn record_raster_error(message: impl Into<String>) {
     });
 }
 
-fn check_session_coverage(text: &str) {
-    SESSION_FONT.with(|s| {
-        if let Some(font) = s.borrow().as_ref() {
-            check_font_coverage(font, text.chars());
-        }
+fn resolve_glyph(font: &FontArc, ch: char) -> ResolvedGlyph<'_> {
+    let id = font.glyph_id(ch);
+    if id.0 != 0 || ch.is_control() {
+        return ResolvedGlyph { font: Cow::Borrowed(font), id, missing: false };
+    }
+    let resolved = SESSION_FONT_FALLBACK.with(|current| {
+        current.borrow().as_ref().map_or(
+            ResolvedGlyph { font: Cow::Borrowed(font), id, missing: true },
+            |fallback| fallback.resolve(font, ch),
+        )
     });
-}
-
-fn check_font_coverage(font: &FontArc, text: impl IntoIterator<Item = char>) {
-    if text
-        .into_iter()
-        .any(|ch| !ch.is_control() && font.glyph_id(ch).0 == 0)
-    {
+    if resolved.missing {
         MISSING_GLYPHS.with(|missing| missing.set(true));
     }
+    resolved
 }
 
 /// Desktop/headless configuration is read once at the session boundary. An
@@ -56,6 +60,32 @@ pub(crate) fn load_default_font() -> Result<FontArc> {
     default_font(
         std::env::var_os("ETHORNELL_SNAPSHOT_FONT"),
         std::env::var_os("ETHORNELL_FONT"),
+    )
+}
+
+/// Desktop selection: explicit fonts, then a usable game-folder font, then
+/// BGI's default text face if it is installed, then any system font. The
+/// chosen face is shared by GPU text, bitmap text and metrics.
+pub(crate) fn load_game_font(root: &Path, gbk: bool) -> Result<FontArc> {
+    if let Some(font) = SESSION_FONT.with(|session| session.borrow().clone()) {
+        return Ok(font);
+    }
+    if let Some(path) = std::env::var_os("ETHORNELL_SNAPSHOT_FONT") {
+        return ethornell_render::FontProvider::load_file(path, 0);
+    }
+    if let Some(path) = std::env::var_os("ETHORNELL_FONT") {
+        match ethornell_render::FontProvider::load_file(&path, 0) {
+            Ok(font) => return Ok(font),
+            Err(error) => tracing::warn!(?path, %error, "explicit text font unusable; trying game and system fonts"),
+        }
+    }
+    let required = if gbk { "A日本語中文简体繁體" } else { "A日本語中文" };
+    if let Some(font) = super::game_font::load(root, required, false) {
+        return Ok(font);
+    }
+    ethornell_render::FontProvider::load_system_for_text_preferring(
+        &[crate::native_user::STOCK_FONT_FACES[0]],
+        required,
     )
 }
 
@@ -74,6 +104,7 @@ fn default_font(
 
 pub(crate) struct FontSessionGuard {
     previous: Option<FontArc>,
+    previous_fallback: Option<FontFallback>,
     previous_missing: bool,
     previous_error: Option<String>,
     // TLS scopes must be exited on the thread which entered them.
@@ -83,6 +114,7 @@ pub(crate) struct FontSessionGuard {
 impl Drop for FontSessionGuard {
     fn drop(&mut self) {
         SESSION_FONT.with(|s| *s.borrow_mut() = self.previous.take());
+        SESSION_FONT_FALLBACK.with(|s| *s.borrow_mut() = self.previous_fallback.take());
         MISSING_GLYPHS.with(|missing| missing.set(self.previous_missing));
         RASTER_ERROR.with(|error| *error.borrow_mut() = self.previous_error.take());
     }
@@ -91,16 +123,27 @@ impl Drop for FontSessionGuard {
 /// Hold through bootstrap, VM ticks, CPU snapshots and teardown. No font bytes
 /// or failed provider lookup survive this scope unless owned by the caller.
 pub(crate) fn enter_font_session(font: &FontArc) -> FontSessionGuard {
+    enter_font_session_with_fallback(font, None)
+}
+
+fn enter_font_session_with_fallback(font: &FontArc, fallback: Option<FontFallback>) -> FontSessionGuard {
     FontSessionGuard {
         previous: SESSION_FONT.with(|s| s.replace(Some(font.clone()))),
+        previous_fallback: SESSION_FONT_FALLBACK.with(|s| s.replace(fallback)),
         previous_missing: MISSING_GLYPHS.with(|missing| missing.replace(false)),
         previous_error: take_raster_error(),
         _not_send: std::marker::PhantomData,
     }
 }
 
+#[cfg(test)]
 pub(crate) fn with_font<T>(font: &FontArc, f: impl FnOnce() -> T) -> T {
     let _restore = enter_font_session(font);
+    f()
+}
+
+pub(crate) fn with_font_fallback<T>(font: &FontArc, fallback: &FontFallback, f: impl FnOnce() -> T) -> T {
+    let _restore = enter_font_session_with_fallback(font, Some(fallback.clone()));
     f()
 }
 
@@ -234,6 +277,21 @@ pub(crate) fn write_composed_runtime_snapshot(
             write_rgba_png(image, &directory.join(format!("{name}.png")))?;
         }
     }
+    for (idx, item) in api.graph_output_draw_items().iter().enumerate() {
+        tracing::debug!(
+            idx,
+            owner = ?item.owner_object,
+            key = %item.key,
+            x = item.x,
+            y = item.y,
+            w = item.width,
+            h = item.height,
+            z = item.z,
+            opacity = item.opacity,
+            blend_mode = item.blend_mode,
+            "SnapshotDrawItem"
+        );
+    }
     write_rgba_png(framebuffer, path)
 }
 
@@ -253,12 +311,40 @@ pub(crate) fn compose_runtime_frame(api: &RuntimeTraceApi, include_text: bool) -
     compose_runtime_frame_through_priority(api, include_text, None)
 }
 
+/// DCTraditionalVR clears its video surface and presents samples independently
+/// of the display tree. No scene objects/text are evaluated on this path.
+pub(crate) fn compose_global_movie_frame(api: &RuntimeTraceApi) -> DecodedImage {
+    let (width, height) = runtime_frame_size(api);
+    let Some(mut out) = new_raster(width, height) else {
+        return DecodedImage { width: 0, height: 0, rgba: Vec::new() };
+    };
+    for pixel in out.rgba.as_chunks_mut::<4>().0 {
+        *pixel = [0, 0, 0, 255];
+    }
+    if let Some(item) = api.directshow_movie_draw_item()
+        && let Some(source) = api.graph_images.get(&item.key)
+    {
+        composite_runtime_item(&mut out, source, &item);
+    }
+    out
+}
+
 pub(crate) fn compose_runtime_frame_with_diagnostics(
     api: &RuntimeTraceApi,
     include_text: bool,
 ) -> RuntimeFrameComposition {
     let render_tree_nodes = api.graph_output_draw_items().len();
-    let framebuffer = compose_runtime_frame(api, include_text);
+    let mut framebuffer = compose_runtime_frame(api, include_text);
+    // Auxiliary host controls are presentation UI, not part of the engine's
+    // bitmap capture API. Keep them out of save/transition source captures.
+    for item in api.native_control_draw_items() {
+        if let Some(image)=api.graph_images.get(&item.key) {composite_runtime_item(&mut framebuffer,image,&item);}
+    }
+    if include_text {
+        for (text,x,y,size) in api.user_modeless_dialog_text_lines() {
+            rasterize_bitmap_text(&mut framebuffer,&text,x as i32,y as i32,size,0.,100.,[0.95,0.95,0.95,1.]);
+        }
+    }
     let framebuffer_hash = stable_framebuffer_hash(&framebuffer);
     RuntimeFrameComposition {
         framebuffer,
@@ -289,7 +375,20 @@ pub(crate) fn compose_runtime_frame_through_priority(
     include_text: bool,
     maximum_priority: Option<i32>,
 ) -> DecodedImage {
-    let (width, height) = runtime_frame_size(api);
+    compose_runtime_region(api, include_text, maximum_priority, [0, 0], runtime_frame_size(api))
+}
+
+/// The same retained scene traversal, in a caller-supplied bitmap viewport.
+/// Graph91:05 captures at (-x,-y); objects beyond the screen edge can still
+/// contribute to the offscreen destination.
+pub(crate) fn compose_runtime_region(
+    api: &RuntimeTraceApi,
+    include_text: bool,
+    maximum_priority: Option<i32>,
+    origin: [i32; 2],
+    size: (u32, u32),
+) -> DecodedImage {
+    let (width, height) = size;
     let Some(mut out) = new_raster(width, height) else {
         return DecodedImage {
             width: 0,
@@ -325,16 +424,17 @@ pub(crate) fn compose_runtime_frame_through_priority(
         let Some(src) = api.graph_images.get(&item.key) else {
             continue;
         };
+        let item = translated_item(item, origin);
         composite_runtime_item(&mut out, src, &item);
     }
 
     if include_text && std::env::var_os("ETHORNELL_SNAPSHOT_HIDE_TEXT").is_none() {
-        for node in api.text_nodes.values() {
+        for node in api.text_nodes.values().flat_map(|n| api.presentation_text_nodes(n)) {
             if maximum_priority.is_none_or(|maximum| node.z <= maximum)
-                && api.should_draw_text_node(node)
+                && api.should_draw_text_node(&node)
             {
-                let mut positioned = node.clone();
-                positioned.style_spans = api.text_node_style_spans(node);
+                let mut positioned = (*node).clone();
+                positioned.style_spans = api.text_node_style_spans(&node);
                 if let Some(surface) = node
                     .target_surface
                     .filter(|surface| api.graph_surfaces.contains_key(surface))
@@ -344,16 +444,19 @@ pub(crate) fn compose_runtime_frame_through_priority(
                     positioned.y += surface_y;
                     positioned.color[3] *= api.surface_display_opacity(surface);
                 }
+                positioned.x -= origin[0] as f32;
+                positioned.y -= origin[1] as f32;
                 let clip = node
                     .target_surface
-                    .and_then(|surface| api.surface_chain_clip(surface));
-                draw_text_node(
+                    .and_then(|surface| api.surface_chain_clip(surface))
+                    .map(|mut clip| { clip.x -= origin[0] as f32; clip.y -= origin[1] as f32; clip });
+                draw_transformed_text_node(
                     &mut out,
-                    api.text_font(),
                     &positioned,
                     api.formatted_text_layout(&positioned),
                     api.text_node_shadow(&positioned),
                     clip,
+                    api.named_font_transform(node.target_surface),
                 );
             }
         }
@@ -365,6 +468,7 @@ pub(crate) fn compose_runtime_frame_through_priority(
         && let Some(item) = api.directshow_movie_draw_item()
         && let Some(src) = api.graph_images.get(&item.key)
     {
+        let item = translated_item(item, origin);
         composite_runtime_item(&mut out, src, &item);
     }
 
@@ -451,6 +555,8 @@ pub(crate) fn compose_graph_object(
     let mut out = new_raster(width.max(1), height.max(1))?;
 
     if let Some(surface) = surface
+        && !api.graph_object_properties.get(&surface.id)
+            .and_then(|p| p.properties.get(&0x88)).is_some_and(|v| v.0 == 0)
         && let Some(resource_id) = surface.resource_id
         && let Some((key, region)) = api.resource_image_region(resource_id)
         && let Some(source) = api.graph_images.get(key)
@@ -497,13 +603,13 @@ pub(crate) fn compose_graph_object(
         composite_runtime_item(&mut out, source, &item);
     }
 
-    for node in selected_text {
+    for node in selected_text.into_iter().flat_map(|n| api.presentation_text_nodes(n)) {
         if !node.enabled || !api.object_enabled_for_layer(node.owner_object) || node.text.is_empty()
         {
             continue;
         }
-        let mut positioned = node.clone();
-        positioned.style_spans = api.text_node_style_spans(node);
+        let mut positioned = (*node).clone();
+        positioned.style_spans = api.text_node_style_spans(&node);
         if let Some(surface) = node
             .target_surface
             .filter(|surface| api.graph_surfaces.contains_key(surface))
@@ -523,17 +629,27 @@ pub(crate) fn compose_graph_object(
                 width: clip.width,
                 height: clip.height,
             });
-        draw_text_node(
+        draw_transformed_text_node(
             &mut out,
-            api.text_font(),
             &positioned,
             api.formatted_text_layout(&positioned),
             api.text_node_shadow(&positioned),
             clip,
+            api.named_font_transform(node.target_surface),
         );
     }
 
     Some(out)
+}
+
+fn translated_item(mut item: RuntimeGraphDrawItem, origin: [i32; 2]) -> RuntimeGraphDrawItem {
+    item.x -= origin[0] as f32;
+    item.y -= origin[1] as f32;
+    if let Some(quad) = item.destination_quad.as_mut() {
+        for point in quad { point[0] -= origin[0] as f32; point[1] -= origin[1] as f32; }
+    }
+    if let Some(clip) = item.clip.as_mut() { clip.x -= origin[0] as f32; clip.y -= origin[1] as f32; }
+    item
 }
 
 fn capture_draw_item(
@@ -543,6 +659,21 @@ fn capture_draw_item(
     origin_x: f32,
     origin_y: f32,
 ) -> Option<RuntimeGraphDrawItem> {
+    if layer.owner_object.unwrap_or(layer_id) == layer_id
+        && api.display_tree.kind(layer_id) == Some(crate::display_tree::NativeDisplayKind::Sprite)
+    {
+        // Sprite captures use the same masked/filtered output as presentation.
+        // Work-bitmap copies never capture the hidden mask as a second image.
+        let mut item = api.graph_output_draw_items().into_iter()
+            .find(|item| item.owner_object == Some(layer_id))?;
+        item.x -= origin_x;
+        item.y -= origin_y;
+        if let Some(quad) = item.destination_quad.as_mut() {
+            for point in quad { point[0] -= origin_x; point[1] -= origin_y; }
+        }
+        if let Some(clip) = item.clip.as_mut() { clip.x -= origin_x; clip.y -= origin_y; }
+        return Some(item);
+    }
     if !layer.enabled || !api.object_enabled_for_layer(layer.owner_object) {
         return None;
     }
@@ -642,11 +773,21 @@ fn capture_draw_item(
 
 pub(crate) fn draw_text_node(
     dst: &mut DecodedImage,
-    selected_font: Option<&FontArc>,
     node: &crate::text::RuntimeTextNode,
     layout: crate::text::RuntimeFormattedTextLayout,
     shadow: TextNodeShadow,
     clip: Option<crate::graph::RuntimeClipRect>,
+) {
+    draw_transformed_text_node(dst, node, layout, shadow, clip, None);
+}
+
+fn draw_transformed_text_node(
+    dst: &mut DecodedImage,
+    node: &crate::text::RuntimeTextNode,
+    layout: crate::text::RuntimeFormattedTextLayout,
+    shadow: TextNodeShadow,
+    clip: Option<crate::graph::RuntimeClipRect>,
+    transform: Option<crate::native_graph_sys91::Graph91FontTransform>,
 ) {
     if !valid_raster(dst)
         || !valid_text_position(node.x, node.y)
@@ -654,21 +795,20 @@ pub(crate) fn draw_text_node(
     {
         return;
     }
-    let Some(font) = selected_font else {
+    let Some(font) = snapshot_font() else {
         draw_fallback_text(dst, node, clip);
         return;
     };
-    check_font_coverage(font, node.text.chars());
     let (default_shadow, message_effect) = match shadow {
         TextNodeShadow::Default(shadow) => (shadow, None),
         TextNodeShadow::Message(effect) => (None, effect),
     };
-    let scale = PxScale::from(node.size.max(12.0));
-    let scaled = font.as_scaled(scale);
+    let size = node.size.max(12.0);
     let line_height = layout.line_height;
     let max_x = (dst.width as f32 - 36.0).max(node.x + 64.0);
     let mut x = node.x;
-    let mut y = node.y + layout.body_y_offset + scaled.ascent();
+    let ascent = FontProvider::cell_ascent(&font, size);
+    let mut y = node.y + layout.body_y_offset + ascent;
     let mut char_index = 0usize;
 
     for ch in node.text.chars() {
@@ -682,8 +822,9 @@ pub(crate) fn draw_text_node(
         let color = runtime_text_style_color(node.color, style);
         let bold = style.is_some_and(|style| style.style.bold);
         let italic = style.is_some_and(|style| style.style.italic);
-        let glyph_id = font.glyph_id(ch);
-        let advance = scaled.h_advance(glyph_id).max(node.size * 0.5);
+        let resolved = resolve_glyph(&font, ch);
+        let advance = resolved.advance(size)
+            + transform.map_or(0.0, |t| t.advance_adjustment(node.size));
         if x + advance > max_x {
             x = node.x;
             y += line_height;
@@ -693,23 +834,23 @@ pub(crate) fn draw_text_node(
                 ch,
                 index: char_index,
                 x,
-                y: y - scaled.ascent(),
+                y: y - ascent,
             };
-            rasterize_placed_glyph_records(
+            rasterize_transformed_glyph_records(
                 dst,
-                Some(font),
                 1,
                 &[placed],
-                node.size.max(12.0),
+                size,
                 color,
                 &|_| None,
                 Some(effect),
+                transform,
             );
             x += advance;
             char_index += 1;
             continue;
         }
-        let glyph = glyph_id.with_scale_and_position(scale, point(x, y));
+        let glyph = resolved.id.with_scale_and_position(resolved.scale(size), point(x, y));
         if let Some(effect) = message_effect {
             let shadow_color = [
                 ((effect.rgb >> 16) & 0xff) as f32 / 255.0,
@@ -717,9 +858,9 @@ pub(crate) fn draw_text_node(
                 (effect.rgb & 0xff) as f32 / 255.0,
                 color[3] * effect.concentration as f32 / 256.0,
             ];
-            draw_glyph(
+            draw_transformed_glyph(
                 dst,
-                &font,
+                &resolved.font,
                 glyph.clone(),
                 shadow_color,
                 effect.dx,
@@ -727,13 +868,14 @@ pub(crate) fn draw_text_node(
                 bold,
                 italic,
                 clip,
+                transform,
             );
         } else if let Some((shadow_x, shadow_y, shadow_alpha)) =
             resolve_text_shadow(default_shadow, node.size)
         {
-            draw_glyph(
+            draw_transformed_glyph(
                 dst,
-                &font,
+                &resolved.font,
                 glyph.clone(),
                 [0.0, 0.0, 0.0, color[3] * shadow_alpha],
                 shadow_x,
@@ -741,9 +883,10 @@ pub(crate) fn draw_text_node(
                 bold,
                 italic,
                 clip,
+                transform,
             );
         }
-        draw_glyph(dst, &font, glyph, color, 0, 0, bold, italic, clip);
+        draw_transformed_glyph(dst, &resolved.font, glyph, color, 0, 0, bold, italic, clip, transform);
         x += advance;
         char_index += 1;
     }
@@ -777,18 +920,15 @@ fn draw_text_run(
     if !valid_text_position(x, y) || !valid_text_raster(size, text.chars().count()) {
         return;
     }
-    check_font_coverage(font, text.chars());
-    let scale = PxScale::from(size);
-    let scaled = font.as_scaled(scale);
-    let baseline = y + scaled.ascent();
+    let baseline = y + FontProvider::cell_ascent(font, size);
     for ch in text.chars() {
-        let glyph_id = font.glyph_id(ch);
-        let advance = scaled.h_advance(glyph_id).max(size * 0.5);
-        let glyph = glyph_id.with_scale_and_position(scale, point(x, baseline));
+        let resolved = resolve_glyph(font, ch);
+        let advance = resolved.advance(size);
+        let glyph = resolved.id.with_scale_and_position(resolved.scale(size), point(x, baseline));
         if let Some((shadow_x, shadow_y, shadow_alpha)) = resolve_text_shadow(shadow, size) {
             draw_glyph(
                 dst,
-                font,
+                &resolved.font,
                 glyph.clone(),
                 [0.0, 0.0, 0.0, color[3] * shadow_alpha],
                 shadow_x,
@@ -798,7 +938,7 @@ fn draw_text_run(
                 clip,
             );
         }
-        draw_glyph(dst, font, glyph, color, 0, 0, false, false, clip);
+        draw_glyph(dst, &resolved.font, glyph, color, 0, 0, false, false, clip);
         x += advance;
     }
 }
@@ -816,6 +956,14 @@ fn resolve_text_shadow(
     ))
 }
 
+fn snapshot_font() -> Option<FontArc> {
+    // Production frontends select the primary face at session startup.
+    let font = SESSION_FONT.with(|s| s.borrow().clone());
+    if font.is_none() {
+        record_raster_error("CPU font session not initialized");
+    }
+    font
+}
 
 /// Rasterize the target's direct bitmap-text path into an existing RGBA
 /// bitmap. Unlike `draw_text_node`, this routine intentionally has no
@@ -824,7 +972,6 @@ fn resolve_text_shadow(
 /// advances only on explicit newlines.
 pub(crate) fn rasterize_bitmap_text(
     dst: &mut DecodedImage,
-    selected_font: Option<&FontArc>,
     text: &str,
     start_x: i32,
     start_y: i32,
@@ -843,7 +990,6 @@ pub(crate) fn rasterize_bitmap_text(
         record_raster_error("non-finite CPU bitmap text spacing/scale");
         return (start_x, start_y);
     }
-    if let Some(font) = selected_font { check_font_coverage(font, text.chars()); }
     let size = size.max(1.0);
     let horizontal_scale = if horizontal_scale_percent > 0.0 {
         horizontal_scale_percent / 100.0
@@ -854,7 +1000,7 @@ pub(crate) fn rasterize_bitmap_text(
     let mut x = start_x as f32;
     let mut line_y = start_y as f32;
 
-    let Some(font) = selected_font else {
+    let Some(font) = snapshot_font() else {
         let char_w = (size * 0.55).max(1.0);
         let char_h = (size * 0.85).max(1.0) as i32;
         for ch in text.chars() {
@@ -878,19 +1024,17 @@ pub(crate) fn rasterize_bitmap_text(
         return (x.round() as i32, line_y.round() as i32);
     };
 
-    let scale = PxScale::from(size);
-    let scaled = font.as_scaled(scale);
     for ch in text.chars() {
         if ch == '\n' {
             x = start_x as f32;
             line_y += line_height;
             continue;
         }
-        let glyph_id = font.glyph_id(ch);
-        let advance = scaled.h_advance(glyph_id).max(size * 0.5);
-        let baseline = line_y + scaled.ascent();
-        let glyph = glyph_id.with_scale_and_position(scale, point(x, baseline));
-        draw_glyph(dst, &font, glyph, color, 0, 0, false, false, None);
+        let resolved = resolve_glyph(&font, ch);
+        let advance = resolved.advance(size);
+        let baseline = line_y + FontProvider::cell_ascent(&font, size);
+        let glyph = resolved.id.with_scale_and_position(resolved.scale(size), point(x, baseline));
+        draw_glyph(dst, &resolved.font, glyph, color, 0, 0, false, false, None);
         // Config resources use 100%; preserve the target's horizontal-scale
         // advance contract for other callers even though ab_glyph does not
         // provide an inexpensive per-glyph X-only transform here.
@@ -908,6 +1052,109 @@ pub(crate) struct DirectTextGlyph {
     pub cell: DecodedImage,
 }
 
+#[derive(Clone, Copy)]
+pub(crate) enum BitmapText<'a> {
+    ShiftJis(&'a [u8]),
+    Unicode(&'a str),
+}
+
+#[derive(Clone, Copy)]
+enum BitmapTextGlyph {
+    Native(u32),
+    Unicode(char),
+}
+
+impl BitmapTextGlyph {
+    fn code(self) -> u32 {
+        match self {
+            Self::Native(code) => code,
+            Self::Unicode(ch) => u32::from(ch),
+        }
+    }
+
+    fn text(self) -> String {
+        match self {
+            Self::Unicode(ch) => ch.to_string(),
+            Self::Native(code) if code < 0x100 => {
+                encoding_rs::SHIFT_JIS.decode(&[code as u8]).0.into_owned()
+            }
+            Self::Native(code) => encoding_rs::SHIFT_JIS
+                .decode(&[(code >> 8) as u8, code as u8]).0.into_owned(),
+        }
+    }
+}
+
+impl BitmapText<'_> {
+    fn len(self) -> usize {
+        match self {
+            Self::ShiftJis(bytes) => bytes.len(),
+            Self::Unicode(text) => text.chars().count(),
+        }
+    }
+
+    fn next(&mut self) -> Option<(BitmapTextGlyph, bool)> {
+        match self {
+            Self::ShiftJis(bytes) => {
+                let (&lead, tail) = bytes.split_first()?;
+                if lead == 0 {
+                    return None;
+                }
+                let double = lead >= 0x80 && !(0xa0..0xe0).contains(&lead);
+                let code = if double {
+                    (u32::from(lead) << 8) | u32::from(tail.first().copied().unwrap_or(0))
+                } else {
+                    u32::from(lead)
+                };
+                *bytes = if double && !tail.is_empty() { &tail[1..] } else { tail };
+                Some((BitmapTextGlyph::Native(code), double))
+            }
+            Self::Unicode(text) => {
+                let ch = text.chars().next()?;
+                if ch == '\0' {
+                    return None;
+                }
+                *text = &text[ch.len_utf8()..];
+                let mut buf = [0; 4];
+                let (bytes, _, errors) = encoding_rs::SHIFT_JIS.encode(ch.encode_utf8(&mut buf));
+                if errors {
+                    Some((BitmapTextGlyph::Unicode(ch), true))
+                } else {
+                    // Keep legacy half-width cells and custom glyph codes
+                    // for characters in the native repertoire.
+                    BitmapText::ShiftJis(&bytes).next()
+                }
+            }
+        }
+    }
+
+    fn take_pitch(&mut self) -> i32 {
+        match self {
+            Self::ShiftJis(bytes) => bytes.split_first().map_or(0, |(&pitch, tail)| {
+                *bytes = tail;
+                i32::from(pitch)
+            }),
+            Self::Unicode(text) => text.chars().next().map_or(0, |ch| {
+                *text = &text[ch.len_utf8()..];
+                i32::from(u8::try_from(ch).unwrap_or(0))
+            }),
+        }
+    }
+}
+
+/// Use the native glyph codes where the text fits CP932. Otherwise retain
+/// the Unicode characters that the caller has already decoded.
+pub(crate) fn with_bitmap_text<T>(
+    text: &str,
+    layout: impl FnOnce(BitmapText<'_>) -> T,
+) -> T {
+    let (encoded, _, errors) = encoding_rs::SHIFT_JIS.encode(text);
+    if errors {
+        layout(BitmapText::Unicode(text))
+    } else {
+        layout(BitmapText::ShiftJis(&encoded))
+    }
+}
+
 /// sub_403840: lay out Shift-JIS `bytes` from (`start_x`, `start_y`).
 /// Every character occupies a fixed cell: `size` wide for a double-byte
 /// code, `size / 2` for a single byte, advancing by that width plus
@@ -917,9 +1164,7 @@ pub(crate) struct DirectTextGlyph {
 /// `bitmap_width` x `bitmap_height` bitmap (sub_40A530 returns 4).
 /// Returns the glyphs and the accumulated advance.
 pub(crate) fn layout_direct_bitmap_text(
-    bytes: &[u8],
-    selected_font: Option<&FontArc>,
-    encoding: crate::localization::DisplayEncoding,
+    mut text: BitmapText<'_>,
     start_x: i32,
     start_y: i32,
     size: u32,
@@ -929,7 +1174,7 @@ pub(crate) fn layout_direct_bitmap_text(
     bitmap_width: u32,
     bitmap_height: u32,
 ) -> (Vec<DirectTextGlyph>, i32) {
-    if !valid_text_raster(size as f32, bytes.len()) {
+    if !valid_text_raster(size as f32, text.len()) {
         return (Vec::new(), 0);
     }
     let size_i = size as i32;
@@ -939,16 +1184,9 @@ pub(crate) fn layout_direct_bitmap_text(
     let mut line_percent = 100_i32;
     let mut wrap: u32 = 0;
     let mut total = 0_i32;
-    let mut index = 0;
     let mut allocated = 0usize;
-    while index < bytes.len() && bytes[index] != 0 {
-        let lead = bytes[index];
-        let double = encoding.is_lead_byte(lead);
-        let code = if double {
-            (u32::from(lead) << 8) | u32::from(bytes.get(index + 1).copied().unwrap_or(0))
-        } else {
-            u32::from(lead)
-        };
+    while let Some((glyph, double)) = text.next() {
+        let code = glyph.code();
         if code >= 0x20 {
             let width = if double { size } else { size >> 1 };
             if wrap != 0 && (x as i64 + i64::from(width)) > i64::from(wrap) {
@@ -968,7 +1206,7 @@ pub(crate) fn layout_direct_bitmap_text(
                 record_raster_error("direct text cell budget exceeded");
                 return (Vec::new(), 0);
             }
-            let ink = direct_text_glyph_cell(code, size, bold, selected_font, encoding);
+            let ink = direct_text_glyph_cell(glyph, size, bold);
             if ink.is_empty() && size != 0 {
                 return (Vec::new(), 0);
             }
@@ -996,10 +1234,7 @@ pub(crate) fn layout_direct_bitmap_text(
             total = total.wrapping_add((width as i32).wrapping_add(spacing));
         } else {
             match code {
-                3 => {
-                    line_percent = i32::from(bytes.get(index + 1).copied().unwrap_or(0));
-                    index += 1;
-                }
+                3 => line_percent = text.take_pitch(),
                 4 => wrap = bitmap_width,
                 10 => {
                     x = start_x;
@@ -1008,7 +1243,6 @@ pub(crate) fn layout_direct_bitmap_text(
                 _ => {}
             }
         }
-        index += if double { 2 } else { 1 };
     }
     (glyphs, total)
 }
@@ -1017,32 +1251,32 @@ pub(crate) fn layout_direct_bitmap_text(
 /// percentage, bold is Boolean, the ninth operand selects proportional cells,
 /// and the tenth is packed RGB. Wrapping reserves one full cell at the right.
 pub(crate) fn layout_styled_bitmap_text(
-    selected_font: Option<&FontArc>, encoding: crate::localization::DisplayEncoding,
-    bytes:&[u8],origin:[i32;2],size:u32,width_percent:i32,bold:bool,
+    mut text:BitmapText<'_>,origin:[i32;2],size:u32,width_percent:i32,bold:bool,
     proportional:bool,packed_rgb:u32,wrap:bool,line_pitch_percent:i32,bitmap:[u32;2]
 )->(Vec<DirectTextGlyph>,i32) {
     const HANGING:&str=",.､｡:;?!ﾞﾟ･、。，．：；？！゛゜‐]})）〕］｝〉》」』】‘“";
     let mut glyphs=Vec::new();let (mut x,mut y)=(origin[0],origin[1]);let mut lines=1i32;
-    let (mut result,mut maximum)=(0i32,0i32);let mut hanging=false;let mut index=0;
+    let (mut result,mut maximum)=(0i32,0i32);let mut hanging=false;
     let full=(size as i32).wrapping_mul(width_percent)/100;
     let right=bitmap[0].wrapping_sub(full as u32);
     let line_step=(size as i32).wrapping_add((size as i32).wrapping_mul(line_pitch_percent)/100);
-    let font=selected_font;let rgb=[(packed_rgb>>16) as u8,(packed_rgb>>8) as u8,packed_rgb as u8];
+    let font=snapshot_font();let rgb=[(packed_rgb>>16) as u8,(packed_rgb>>8) as u8,packed_rgb as u8];
     let mut allocated=0usize;
-    while index<bytes.len() && bytes[index]!=0 {
-        let lead=bytes[index];let double=encoding.is_lead_byte(lead);
-        let n=if double {2}else{1};let end=(index+n).min(bytes.len());
-        let text=encoding.encoding().decode(&bytes[index..end]).0.into_owned();let ch=text.chars().next().unwrap_or('\0');index=end;
+    while let Some((glyph, double)) = text.next() {
+        let text = glyph.text();
+        let ch = text.chars().next().unwrap_or('\0');
+        let lead = glyph.code();
         if lead==10 {lines=lines.wrapping_add(1);x=origin[0];y=y.wrapping_add(line_step);hanging=false;if !wrap {maximum=maximum.max(result);result=0;}continue;}
-        if let Some(font)=font { check_font_coverage(font, text.chars()); }
         let nominal=if double {full}else{full/2};
         let Some(mut cell)=new_raster((2*full).max(1) as u32,size) else{return (Vec::new(),0);};
         allocated=allocated.saturating_add(cell.rgba.len());if allocated>MAX_RASTER_BYTES {record_raster_error("styled text cell budget exceeded");return (Vec::new(),0);}
         let mut ink_left=cell.width;let mut ink_right=0u32;let mut has_ink=false;
         if let Some(font)=&font {
-            let scale=PxScale{x:size as f32*width_percent as f32/100.0,y:size as f32};
-            let baseline=font.as_scaled(scale).ascent();
-            if let Some(outlined)=font.outline_glyph(font.glyph_id(ch).with_scale_and_position(scale,point(0.0,baseline))) {
+            let resolved = resolve_glyph(font, ch);
+            let base = resolved.scale(size as f32);
+            let scale = PxScale { x: base.x * width_percent as f32 / 100.0, y: base.y };
+            let baseline = FontProvider::cell_ascent(font, size as f32);
+            if let Some(outlined)=resolved.font.outline_glyph(resolved.id.with_scale_and_position(scale,point(0.0,baseline))) {
                 let bounds=outlined.px_bounds();
                 if valid_glyph_bounds(bounds) {outlined.draw(|gx,gy,coverage|{
                     let py=bounds.min.y as i32+gy as i32;let px=bounds.min.x as i32+gx as i32;
@@ -1077,34 +1311,28 @@ pub(crate) fn layout_styled_bitmap_text(
 /// sub_42F790: draw one code with TextOut at (0, 0) into the font's
 /// monochrome `size` x `size` DIB. 0x7F is drawn as U+2014 and 0xEF40 as
 /// two U+2014; other codes at or above 0xEF40 draw nothing.
-fn direct_text_glyph_cell(code: u32, size: u32, bold: bool, selected_font: Option<&FontArc>, encoding: crate::localization::DisplayEncoding) -> Vec<bool> {
+fn direct_text_glyph_cell(glyph: BitmapTextGlyph, size: u32, bold: bool) -> Vec<bool> {
     if !valid_text_raster(size as f32, 1) {
         return Vec::new();
     }
     let mut ink = vec![false; (size * size) as usize];
-    let text: String = match code {
-        0x7F if encoding == crate::localization::DisplayEncoding::Cp932 => "\u{2014}".into(),
-        0xEF40 if encoding == crate::localization::DisplayEncoding::Cp932 => "\u{2014}\u{2014}".into(),
-        c if c >= 0xEF40 && encoding == crate::localization::DisplayEncoding::Cp932 => return ink,
-        c if c < 0x100 => encoding.encoding().decode(&[c as u8]).0.into_owned(),
-        c => encoding.encoding()
-            .decode(&[(c >> 8) as u8, c as u8])
-            .0
-            .into_owned(),
+    let text = match glyph {
+        BitmapTextGlyph::Native(0x7f) => "\u{2014}".into(),
+        BitmapTextGlyph::Native(0xef40) => "\u{2014}\u{2014}".into(),
+        BitmapTextGlyph::Native(code) if code >= 0xef40 => return ink,
+        _ => glyph.text(),
     };
-    let Some(font) = selected_font else {
+    let Some(font) = snapshot_font() else {
         return ink;
     };
-    check_font_coverage(font, text.chars());
-    let scale = PxScale::from(size as f32);
-    let scaled = font.as_scaled(scale);
     let mut pen = 0.0_f32;
     for ch in text.chars() {
-        let glyph = font
-            .glyph_id(ch)
-            .with_scale_and_position(scale, point(pen, scaled.ascent()));
-        pen += scaled.h_advance(font.glyph_id(ch));
-        let Some(outlined) = font.outline_glyph(glyph) else {
+        let resolved = resolve_glyph(&font, ch);
+        let glyph = resolved.id.with_scale_and_position(
+            resolved.scale(size as f32), point(pen, FontProvider::cell_ascent(&font, size as f32)),
+        );
+        pen += resolved.advance(size as f32);
+        let Some(outlined) = resolved.font.outline_glyph(glyph) else {
             continue;
         };
         let bounds = outlined.px_bounds();
@@ -1128,22 +1356,18 @@ fn direct_text_glyph_cell(code: u32, size: u32, bold: bool, selected_font: Optio
 }
 
 /// Horizontal advance of one glyph, scaled by the horizontal percentage.
-pub(crate) fn glyph_advance(selected_font: Option<&FontArc>, ch: char, size: f32, horizontal_scale_percent: f32) -> f32 {
+pub(crate) fn glyph_advance(ch: char, size: f32, horizontal_scale_percent: f32) -> f32 {
     if !valid_text_raster(size, 1) {
         return 0.0;
     }
-    if let Some(font) = selected_font { check_font_coverage(font, [ch]); }
     let scale = if horizontal_scale_percent > 0.0 {
         horizontal_scale_percent / 100.0
     } else {
         1.0
     };
     let size = size.max(1.0);
-    let base = match selected_font {
-        Some(font) => font
-            .as_scaled(PxScale::from(size))
-            .h_advance(font.glyph_id(ch))
-            .max(size * 0.5),
+    let base = match snapshot_font() {
+        Some(font) => resolve_glyph(&font, ch).advance(size),
         None if ch.is_ascii() => size * 0.5,
         None => size,
     };
@@ -1154,7 +1378,6 @@ pub(crate) fn glyph_advance(selected_font: Option<&FontArc>, ch: char, size: f32
 /// override the colour of a character (markup colour spans).
 pub(crate) fn rasterize_placed_glyphs(
     dst: &mut DecodedImage,
-    selected_font: Option<&FontArc>,
     glyphs: &[crate::text_layout::PlacedGlyph],
     size: f32,
     color: [f32; 4],
@@ -1164,11 +1387,7 @@ pub(crate) fn rasterize_placed_glyphs(
         return;
     }
     let size = size.max(1.0);
-    let scale = PxScale::from(size);
-    let font = selected_font;
-    if let Some(font) = font {
-        check_font_coverage(font, glyphs.iter().map(|glyph| glyph.ch));
-    }
+    let font = snapshot_font();
     for glyph in glyphs {
         if !valid_text_position(glyph.x, glyph.y) {
             return;
@@ -1176,11 +1395,10 @@ pub(crate) fn rasterize_placed_glyphs(
         let color = color_of(glyph.index).unwrap_or(color);
         match font.as_ref() {
             Some(font) => {
-                let baseline = glyph.y + font.as_scaled(scale).ascent();
-                let placed = font
-                    .glyph_id(glyph.ch)
-                    .with_scale_and_position(scale, point(glyph.x, baseline));
-                draw_glyph(dst, &font, placed, color, 0, 0, false, false, None);
+                let baseline = glyph.y + FontProvider::cell_ascent(font, size);
+                let resolved = resolve_glyph(font, glyph.ch);
+                let placed = resolved.id.with_scale_and_position(resolved.scale(size), point(glyph.x, baseline));
+                draw_glyph(dst, &resolved.font, placed, color, 0, 0, false, false, None);
             }
             None => fill_rect(
                 dst,
@@ -1225,34 +1443,49 @@ fn glyph_cell(
     y: f32,
     size: f32,
     rgb: [u8; 3],
+    horizontal_scale:f32,
+    bold:bool,
+    italic:bool,
+    transform: Option<crate::native_graph_sys91::Graph91FontTransform>,
 ) -> Option<(DecodedImage, i32, i32)> {
     if !valid_text_position(x, y) {
         return None;
     }
-    let scale = PxScale::from(size);
-    let baseline = y + font.as_scaled(scale).ascent();
-    let outlined = font.outline_glyph(
-        font.glyph_id(ch)
-            .with_scale_and_position(scale, point(x, baseline)),
+    let ratios = transform.map_or([1.0; 2], |t| t.scales());
+    let resolved = resolve_glyph(font, ch);
+    let base = resolved.scale(size);
+    let scale = PxScale { x: base.x * horizontal_scale * ratios[0], y: base.y * ratios[1] };
+    let baseline = (y + FontProvider::cell_ascent(font, size)) * ratios[1];
+    let outlined = resolved.font.outline_glyph(
+        resolved.id
+            .with_scale_and_position(scale, point(x * ratios[0], baseline)),
     )?;
     let bounds = outlined.px_bounds();
     if !valid_glyph_bounds(bounds) {
         return None;
     }
     let (left, top) = (bounds.min.x as i32, bounds.min.y as i32);
-    let width = (bounds.max.x as i32 - left).max(1) as u32;
     let height = (bounds.max.y as i32 - top).max(1) as u32;
+    let width = (bounds.max.x as i32 - left).max(1) as u32
+        +u32::from(bold)+if italic {(height as f32*0.2).ceil() as u32} else {0};
     let mut cell = new_raster(width, height)?;
     outlined.draw(|gx, gy, coverage| {
-        if gx < width && gy < height {
-            let at = ((gy * width + gx) * 4) as usize;
-            let alpha = (coverage.clamp(0.0, 1.0) * 255.0).round() as u8;
-            if alpha > cell.rgba[at + 3] {
-                cell.rgba[at..at + 4].copy_from_slice(&[rgb[0], rgb[1], rgb[2], alpha]);
+        let gx=gx+if italic {((height-gy) as f32*0.2).round() as u32} else {0};
+        for stroke in 0..=u32::from(bold) {
+            let gx=gx+stroke;
+            if gx < width && gy < height {
+                let at = ((gy * width + gx) * 4) as usize;
+                let alpha = (coverage.clamp(0.0, 1.0) * 255.0).round() as u8;
+                if alpha > cell.rgba[at + 3] {cell.rgba[at..at + 4].copy_from_slice(&[rgb[0], rgb[1], rgb[2], alpha]);}
             }
         }
     });
-    Some((cell, left, top))
+    if let Some(transform) = transform {
+        let cell = crate::font_transform::reduce_glyph_coverage(&cell, ratios);
+        let left = (left as f32 / ratios[0] + size * transform.offset_x as f32 / 65536.0).floor() as i32;
+        let top = (top as f32 / ratios[1] + size * transform.offset_y as f32 / 65536.0).floor() as i32;
+        Some((cell, left, top))
+    } else { Some((cell, left, top)) }
 }
 
 /// sub_435290's per-character records, blitted onto `dst` (format
@@ -1264,7 +1497,6 @@ fn glyph_cell(
 /// coverage within (dx, dy) (sub_433180).
 pub(crate) fn rasterize_placed_glyph_records(
     dst: &mut DecodedImage,
-    selected_font: Option<&FontArc>,
     dst_format: i32,
     glyphs: &[crate::text_layout::PlacedGlyph],
     size: f32,
@@ -1272,21 +1504,43 @@ pub(crate) fn rasterize_placed_glyph_records(
     color_of: &dyn Fn(usize) -> Option<[f32; 4]>,
     shadow: Option<TextShadow>,
 ) {
+    rasterize_transformed_glyph_records(dst, dst_format, glyphs, size, color, color_of, shadow, None);
+}
+
+pub(crate) fn rasterize_transformed_glyph_records(
+    dst: &mut DecodedImage,
+    dst_format: i32,
+    glyphs: &[crate::text_layout::PlacedGlyph],
+    size: f32,
+    color: [f32; 4],
+    color_of: &dyn Fn(usize) -> Option<[f32; 4]>,
+    shadow: Option<TextShadow>,
+    transform: Option<crate::native_graph_sys91::Graph91FontTransform>,
+) {
+    rasterize_styled_glyph_records(dst,dst_format,glyphs,size,color,color_of,shadow,transform,&|_|(size,1.,false,false));
+}
+
+pub(crate) fn rasterize_styled_glyph_records(
+    dst:&mut DecodedImage,dst_format:i32,glyphs:&[crate::text_layout::PlacedGlyph],size:f32,
+    color:[f32;4],color_of:&dyn Fn(usize)->Option<[f32;4]>,shadow:Option<TextShadow>,
+    transform:Option<crate::native_graph_sys91::Graph91FontTransform>,
+    metrics:&dyn Fn(usize)->(f32,f32,bool,bool),
+) {
     if !valid_raster(dst) || !valid_text_raster(size, glyphs.len()) {
         return;
     }
-    let Some(font) = selected_font else {
-        rasterize_placed_glyphs(dst, None, glyphs, size, color, color_of);
+    let Some(font) = snapshot_font() else {
+        rasterize_placed_glyphs(dst, glyphs, size, color, color_of);
         return;
     };
-    check_font_coverage(&font, glyphs.iter().map(|glyph| glyph.ch));
-    let size = size.max(1.0);
     let byte = |value: f32| (value.clamp(0.0, 1.0) * 255.0).round() as u8;
     let shadow = shadow.filter(|shadow| matches!(shadow.mode, 1 | 2));
     for glyph in glyphs {
+        let (size,width,bold,italic)=metrics(glyph.index);
+        if !valid_text_raster(size,1)||!width.is_finite()||width<=0.||width>128. {record_raster_error("invalid styled glyph metrics");return;}
         let color = color_of(glyph.index).unwrap_or(color);
         let rgb = [byte(color[0]), byte(color[1]), byte(color[2])];
-        let Some((cell, left, top)) = glyph_cell(&font, glyph.ch, glyph.x, glyph.y, size, rgb)
+        let Some((cell, left, top)) = glyph_cell(&font, glyph.ch, glyph.x, glyph.y, size, rgb,width,bold,italic,transform)
         else {
             continue;
         };
@@ -1331,22 +1585,37 @@ pub(crate) fn rasterize_placed_glyph_records(
             crate::bitmap_blend::blit_mode(&mut record, 2, &cell, 2, 0, 0, 0, 0);
         } else {
             let mut glow = record.clone();
+            let cw = cell.width as usize;
+            let ch = cell.height as usize;
+            let sat_w = cw + 1;
+            let mut sat = vec![0u32; sat_w * (ch + 1)];
+            for cy in 0..ch {
+                let mut row_sum = 0u32;
+                let src_row = cy * cw;
+                let prev_sat_row = cy * sat_w;
+                let curr_sat_row = (cy + 1) * sat_w;
+                for cx in 0..cw {
+                    row_sum += u32::from(cell.rgba[(src_row + cx) * 4 + 3]);
+                    sat[curr_sat_row + cx + 1] = sat[prev_sat_row + cx + 1] + row_sum;
+                }
+            }
+            let cw_i = cw as i32;
+            let ch_i = ch as i32;
             for y in 0..height as i32 {
+                let y0 = (y - 2 * dy).clamp(0, ch_i) as usize;
+                let y1 = (y + 1).clamp(0, ch_i) as usize;
+                let row_at = (y as usize * width as usize) * 4;
                 for x in 0..width as i32 {
-                    let mut sum = 0u32;
-                    for sy in (y - 2 * dy)..=y {
-                        for sx in (x - 2 * dx)..=x {
-                            if (0..cell.width as i32).contains(&sx)
-                                && (0..cell.height as i32).contains(&sy)
-                            {
-                                sum += u32::from(
-                                    cell.rgba
-                                        [((sy as u32 * cell.width + sx as u32) * 4 + 3) as usize],
-                                );
-                            }
-                        }
-                    }
-                    let at = ((y as u32 * width + x as u32) * 4) as usize;
+                    let x0 = (x - 2 * dx).clamp(0, cw_i) as usize;
+                    let x1 = (x + 1).clamp(0, cw_i) as usize;
+                    let sum = if x0 < x1 && y0 < y1 {
+                        sat[y1 * sat_w + x1] + sat[y0 * sat_w + x0]
+                            - sat[y0 * sat_w + x1]
+                            - sat[y1 * sat_w + x0]
+                    } else {
+                        0
+                    };
+                    let at = row_at + x as usize * 4;
                     glow.rgba[at..at + 4].copy_from_slice(&[
                         shadow_rgb[0],
                         shadow_rgb[1],
@@ -1362,19 +1631,17 @@ pub(crate) fn rasterize_placed_glyph_records(
     }
 }
 
-pub(crate) fn measure_text_advance(selected_font: Option<&FontArc>, text: &str, size: f32, spacing: f32) -> i32 {
+pub(crate) fn measure_text_advance(text: &str, size: f32, spacing: f32) -> i32 {
     if !valid_text_raster(size, text.chars().count()) {
         return 0;
     }
-    if let Some(font) = selected_font { check_font_coverage(font, text.chars()); }
     let glyph_count = text.chars().count();
     if glyph_count == 0 {
         return 0;
     }
-    let width = if let Some(font) = selected_font {
-        let scaled = font.as_scaled(PxScale::from(size.max(1.0)));
+    let width = if let Some(font) = snapshot_font() {
         text.chars()
-            .map(|character| scaled.h_advance(font.glyph_id(character)))
+            .map(|character| resolve_glyph(&font, character).advance(size))
             .sum::<f32>()
     } else {
         text.chars()
@@ -1445,6 +1712,62 @@ fn draw_glyph(
             blend_pixel_native(&mut dst.rgba[i..i + 4], &src, 1.0, 0);
         }
     });
+}
+
+fn draw_transformed_glyph(
+    dst: &mut DecodedImage,
+    font: &FontArc,
+    glyph: ab_glyph::Glyph,
+    color: [f32; 4],
+    dx: i32,
+    dy: i32,
+    bold: bool,
+    italic: bool,
+    clip: Option<crate::graph::RuntimeClipRect>,
+    transform: Option<crate::native_graph_sys91::Graph91FontTransform>,
+) {
+    let Some(transform) = transform else {
+        return draw_glyph(dst, font, glyph, color, dx, dy, bold, italic, clip);
+    };
+    if !valid_text_position(glyph.position.x, glyph.position.y) { return; }
+    let ratios = transform.scales();
+    let size = glyph.scale.y;
+    let logical_size = size / FontProvider::pixel_em_scale(font, 1.0).y;
+    let high = ab_glyph::Glyph {
+        scale: PxScale { x: glyph.scale.x * ratios[0], y: size * ratios[1] },
+        position: point(glyph.position.x * ratios[0], glyph.position.y * ratios[1]),
+        ..glyph
+    };
+    let Some(outline) = font.outline_glyph(high) else { return; };
+    let bounds = outline.px_bounds();
+    if !valid_glyph_bounds(bounds) { return; }
+    let Some(mut cell) = new_raster(bounds.width() as u32, bounds.height() as u32) else { return; };
+    outline.draw(|x, y, coverage| {
+        let at = ((y * cell.width + x) * 4) as usize;
+        cell.rgba[at..at+4].copy_from_slice(&[255, 255, 255, (coverage * 255.0).round() as u8]);
+    });
+    let cell = crate::font_transform::reduce_glyph_coverage(&cell, ratios);
+    let left = (bounds.min.x / ratios[0] + logical_size * transform.offset_x as f32 / 65536.0).floor() as i32;
+    let top = (bounds.min.y / ratios[1] + logical_size * transform.offset_y as f32 / 65536.0).floor() as i32;
+    for gy in 0..cell.height {
+        for gx in 0..cell.width {
+            let coverage = cell.rgba[((gy * cell.width + gx) * 4 + 3) as usize] as f32 / 255.0;
+            let italic_dx = if italic { ((cell.height - gy) as f32 * 0.20).round() as i32 } else { 0 };
+            let y = top.saturating_add(gy as i32).saturating_add(dy);
+            for bold_dx in 0..=i32::from(bold) {
+                let x = left.saturating_add(gx as i32).saturating_add(dx).saturating_add(italic_dx).saturating_add(bold_dx);
+                if x < 0 || y < 0 || x >= dst.width as i32 || y >= dst.height as i32 || !point_in_clip(x,y,clip) { continue; }
+                let src = [
+                    (color[0].clamp(0.0,1.0)*255.0).round() as u8,
+                    (color[1].clamp(0.0,1.0)*255.0).round() as u8,
+                    (color[2].clamp(0.0,1.0)*255.0).round() as u8,
+                    (coverage*color[3]).clamp(0.0,1.0).mul_add(255.0,0.0).round() as u8,
+                ];
+                let at = ((y as u32*dst.width+x as u32)*4) as usize;
+                blend_pixel_native(&mut dst.rgba[at..at+4],&src,1.0,0);
+            }
+        }
+    }
 }
 
 fn runtime_text_style_at(
@@ -1638,38 +1961,286 @@ fn composite_affine_mode5(
     }
 
     let alpha_scale = opacity.clamp(0.0, 1.0);
-    for dy in y0..y1 {
-        for dx in x0..x1 {
-            let px = dx as f32 + 0.5 - top_left[0];
+    let inv_det = 1.0 / determinant;
+    let du_dx = vy * inv_det;
+    let dv_dx = -uy * inv_det;
+    let dst_w = dst.width as usize;
+    let dst_px = dst.rgba.as_chunks_mut::<4>().0;
+    let src_w = src.width as i32;
+    let src_h = src.height as i32;
+    let src_wu = src.width as usize;
+    let src_px = src.rgba.as_chunks::<4>().0;
+    let x0_u = x0 as usize;
+    let x1_u = x1 as usize;
+    let y0_u = y0 as usize;
+    let y1_u = y1 as usize;
+    let span_f = (x1 - x0) as f32;
+    let x0_px = x0 as f32 + 0.5 - top_left[0];
+    let direct_opaque_copy = ignore_source_alpha && alpha_scale == 1.0 && blend_mode == 128;
+    let skip_zero_source_alpha = can_skip_zero_source_alpha(blend_mode, alpha_scale);
+    let fixed_src_ok = src.width <= 16384 && src.height <= 16384;
+
+    let render_rows = |band_y0: usize, band_dst: &mut [[u8; 4]]| {
+        const ONE_Q24: u32 = 1 << 24;
+        const SCALE_Q24: f64 = 16_777_216.0;
+        const SCALE_Q16: f64 = 65_536.0;
+        let band_rows = band_dst.len() / dst_w;
+        let du_fp = (f64::from(du_dx) * SCALE_Q24).round() as i32;
+        let dv_fp = (f64::from(dv_dx) * SCALE_Q24).round() as i32;
+        let dsx_fp = (f64::from(du_dx) * f64::from(src_width) * SCALE_Q16).round() as i32;
+        let dsy_fp = (f64::from(dv_dx) * f64::from(src_height) * SCALE_Q16).round() as i32;
+
+        for row_idx in 0..band_rows {
+            let dy = (band_y0 + row_idx) as i32;
             let py = dy as f32 + 0.5 - top_left[1];
-            let u = (px * vy - py * vx) / determinant;
-            let v = (ux * py - uy * px) / determinant;
-            if !(0.0..1.0).contains(&u) || !(0.0..1.0).contains(&v) {
+            let u0 = (x0_px * vy - py * vx) * inv_det;
+            let v0 = (ux * py - uy * x0_px) * inv_det;
+            let dst_row = &mut band_dst[row_idx * dst_w + x0_u..row_idx * dst_w + x1_u];
+
+            let use_fixed = fixed_src_ok
+                && (u0.abs() + (du_dx * span_f).abs()) < 64.0
+                && (v0.abs() + (dv_dx * span_f).abs()) < 64.0;
+            if use_fixed {
+                let mut u_fp = (f64::from(u0) * SCALE_Q24).round() as i32;
+                let mut v_fp = (f64::from(v0) * SCALE_Q24).round() as i32;
+                let mut sx_fp =
+                    ((f64::from(src_x) + f64::from(u0) * f64::from(src_width) - 0.5) * SCALE_Q16)
+                        .round() as i32;
+                let mut sy_fp =
+                    ((f64::from(src_y) + f64::from(v0) * f64::from(src_height) - 0.5) * SCALE_Q16)
+                        .round() as i32;
+
+                if linear_sampling && direct_opaque_copy {
+                    for dst_cell in dst_row.iter_mut() {
+                        if ((u_fp as u32) | (v_fp as u32)) < ONE_Q24 {
+                            let ix = sx_fp >> 16;
+                            let iy = sy_fp >> 16;
+                            let fx = ((sx_fp >> 12) & 15) as u32;
+                            let fy = ((sy_fp >> 12) & 15) as u32;
+                            let (p00, p10, p01, p11) =
+                                if ix >= 0 && iy >= 0 && ix + 1 < src_w && iy + 1 < src_h {
+                                    let r0 = iy as usize * src_wu + ix as usize;
+                                    let r1 = r0 + src_wu;
+                                    (src_px[r0], src_px[r0 + 1], src_px[r1], src_px[r1 + 1])
+                                } else {
+                                    (
+                                        source_pixel_or_zero(src, ix, iy),
+                                        source_pixel_or_zero(src, ix + 1, iy),
+                                        source_pixel_or_zero(src, ix, iy + 1),
+                                        source_pixel_or_zero(src, ix + 1, iy + 1),
+                                    )
+                                };
+                            if p00 != [0; 4] || p10 != [0; 4] || p01 != [0; 4] || p11 != [0; 4] {
+                                let inv_fx = 16 - fx;
+                                let inv_fy = 16 - fy;
+                                let w00 = inv_fx * inv_fy;
+                                let w10 = fx * inv_fy;
+                                let w01 = inv_fx * fy;
+                                let w11 = fx * fy;
+                                *dst_cell = [
+                                    ((u32::from(p00[0]) * w00
+                                        + u32::from(p10[0]) * w10
+                                        + u32::from(p01[0]) * w01
+                                        + u32::from(p11[0]) * w11)
+                                        >> 8) as u8,
+                                    ((u32::from(p00[1]) * w00
+                                        + u32::from(p10[1]) * w10
+                                        + u32::from(p01[1]) * w01
+                                        + u32::from(p11[1]) * w11)
+                                        >> 8) as u8,
+                                    ((u32::from(p00[2]) * w00
+                                        + u32::from(p10[2]) * w10
+                                        + u32::from(p01[2]) * w01
+                                        + u32::from(p11[2]) * w11)
+                                        >> 8) as u8,
+                                    255,
+                                ];
+                            }
+                        }
+                        u_fp = u_fp.wrapping_add(du_fp);
+                        v_fp = v_fp.wrapping_add(dv_fp);
+                        sx_fp = sx_fp.wrapping_add(dsx_fp);
+                        sy_fp = sy_fp.wrapping_add(dsy_fp);
+                    }
+                } else if linear_sampling {
+                    for dst_cell in dst_row.iter_mut() {
+                        if ((u_fp as u32) | (v_fp as u32)) < ONE_Q24 {
+                            let ix = sx_fp >> 16;
+                            let iy = sy_fp >> 16;
+                            let fx = ((sx_fp >> 12) & 15) as u32;
+                            let fy = ((sy_fp >> 12) & 15) as u32;
+                            let (p00, p10, p01, p11) =
+                                if ix >= 0 && iy >= 0 && ix + 1 < src_w && iy + 1 < src_h {
+                                    let r0 = iy as usize * src_wu + ix as usize;
+                                    let r1 = r0 + src_wu;
+                                    (src_px[r0], src_px[r0 + 1], src_px[r1], src_px[r1 + 1])
+                                } else {
+                                    (
+                                        source_pixel_or_zero(src, ix, iy),
+                                        source_pixel_or_zero(src, ix + 1, iy),
+                                        source_pixel_or_zero(src, ix, iy + 1),
+                                        source_pixel_or_zero(src, ix + 1, iy + 1),
+                                    )
+                                };
+                            if p00 != [0; 4] || p10 != [0; 4] || p01 != [0; 4] || p11 != [0; 4] {
+                                let inv_fx = 16 - fx;
+                                let inv_fy = 16 - fy;
+                                let w00 = inv_fx * inv_fy;
+                                let w10 = fx * inv_fy;
+                                let w01 = inv_fx * fy;
+                                let w11 = fx * fy;
+                                let source = [
+                                    ((u32::from(p00[0]) * w00
+                                        + u32::from(p10[0]) * w10
+                                        + u32::from(p01[0]) * w01
+                                        + u32::from(p11[0]) * w11)
+                                        >> 8) as u8,
+                                    ((u32::from(p00[1]) * w00
+                                        + u32::from(p10[1]) * w10
+                                        + u32::from(p01[1]) * w01
+                                        + u32::from(p11[1]) * w11)
+                                        >> 8) as u8,
+                                    ((u32::from(p00[2]) * w00
+                                        + u32::from(p10[2]) * w10
+                                        + u32::from(p01[2]) * w01
+                                        + u32::from(p11[2]) * w11)
+                                        >> 8) as u8,
+                                    if ignore_source_alpha {
+                                        255
+                                    } else {
+                                        ((u32::from(p00[3]) * w00
+                                            + u32::from(p10[3]) * w10
+                                            + u32::from(p01[3]) * w01
+                                            + u32::from(p11[3]) * w11)
+                                            >> 8) as u8
+                                    },
+                                ];
+                                if source[3] != 0 || !skip_zero_source_alpha {
+                                    composite_native_rgba(
+                                        dst_cell,
+                                        source,
+                                        alpha_scale,
+                                        blend_mode,
+                                    );
+                                }
+                            }
+                        }
+                        u_fp = u_fp.wrapping_add(du_fp);
+                        v_fp = v_fp.wrapping_add(dv_fp);
+                        sx_fp = sx_fp.wrapping_add(dsx_fp);
+                        sy_fp = sy_fp.wrapping_add(dsy_fp);
+                    }
+                } else {
+                    for dst_cell in dst_row.iter_mut() {
+                        if ((u_fp as u32) | (v_fp as u32)) < ONE_Q24 {
+                            let ix = sx_fp >> 16;
+                            let iy = sy_fp >> 16;
+                            if ix >= 0 && iy >= 0 && ix < src_w && iy < src_h {
+                                let mut source = src_px[iy as usize * src_wu + ix as usize];
+                                if ignore_source_alpha {
+                                    source[3] = 255;
+                                }
+                                if direct_opaque_copy {
+                                    *dst_cell = source;
+                                } else if source[3] != 0 || !skip_zero_source_alpha {
+                                    composite_native_rgba(
+                                        dst_cell,
+                                        source,
+                                        alpha_scale,
+                                        blend_mode,
+                                    );
+                                }
+                            }
+                        }
+                        u_fp = u_fp.wrapping_add(du_fp);
+                        v_fp = v_fp.wrapping_add(dv_fp);
+                        sx_fp = sx_fp.wrapping_add(dsx_fp);
+                        sy_fp = sy_fp.wrapping_add(dsy_fp);
+                    }
+                }
                 continue;
             }
-            // UV 0/1 represent source texel edges. Convert back to the native
-            // convention where integer source coordinates are texel centres.
-            let source_x = src_x + u * src_width - 0.5;
-            let source_y = src_y + v * src_height - 0.5;
-            let source = if linear_sampling {
-                sample_mode5_bilinear(src, source_x, source_y)
-            } else {
-                sample_mode5_nearest(src, source_x, source_y)
-            };
-            let Some(mut source) = source else {
-                continue;
-            };
-            if ignore_source_alpha {
-                source[3] = 255;
+
+            let mut u = u0;
+            let mut v = v0;
+            for dst_cell in dst_row.iter_mut() {
+                if (0.0..1.0).contains(&u) && (0.0..1.0).contains(&v) {
+                    let source_x = src_x + u * src_width - 0.5;
+                    let source_y = src_y + v * src_height - 0.5;
+                    let source = if linear_sampling {
+                        sample_mode5_bilinear(src, source_x, source_y)
+                    } else {
+                        sample_mode5_nearest(src, source_x, source_y)
+                    };
+                    if let Some(mut source) = source {
+                        if ignore_source_alpha {
+                            source[3] = 255;
+                        }
+                        if source[3] != 0 || !skip_zero_source_alpha {
+                            composite_native_rgba(dst_cell, source, alpha_scale, blend_mode);
+                        }
+                    }
+                }
+                u += du_dx;
+                v += dv_dx;
             }
-            let dst_i = ((dy as u32 * dst.width + dx as u32) * 4) as usize;
-            blend_pixel_native(
-                &mut dst.rgba[dst_i..dst_i + 4],
-                &source,
-                alpha_scale,
-                blend_mode,
-            );
         }
+    };
+
+    let row_count = y1_u - y0_u;
+    let total_pixels = row_count * (x1_u - x0_u);
+    let max_workers = {
+        #[cfg(target_os = "vita")]
+        {
+            3usize
+        }
+        #[cfg(not(target_os = "vita"))]
+        {
+            std::thread::available_parallelism()
+                .map(|n| n.get())
+                .unwrap_or(1)
+                .min(4)
+        }
+    };
+    let dst_band_all = &mut dst_px[y0_u * dst_w..y1_u * dst_w];
+    if max_workers <= 1 || row_count < 32 || total_pixels < 256 * 1024 {
+        render_rows(y0_u, dst_band_all);
+    } else {
+        let rows_per_job = 32usize;
+        let chunk_pixels = rows_per_job * dst_w;
+        let jobs: std::sync::Mutex<Vec<(usize, &mut [[u8; 4]])>> = std::sync::Mutex::new(
+            dst_band_all
+                .chunks_mut(chunk_pixels)
+                .enumerate()
+                .map(|(idx, chunk)| (y0_u + idx * rows_per_job, chunk))
+                .rev()
+                .collect(),
+        );
+        let run_worker = || loop {
+            let job = {
+                let mut guard = jobs.lock().unwrap_or_else(|e| e.into_inner());
+                guard.pop()
+            };
+            let Some((band_y0, chunk)) = job else {
+                break;
+            };
+            render_rows(band_y0, chunk);
+        };
+        std::thread::scope(|scope| {
+            let mut handles = Vec::with_capacity(max_workers.saturating_sub(1));
+            for _ in 0..max_workers.saturating_sub(1) {
+                if let Ok(handle) = std::thread::Builder::new()
+                    .stack_size(128 * 1024)
+                    .spawn_scoped(scope, || run_worker())
+                {
+                    handles.push(handle);
+                }
+            }
+            run_worker();
+            for handle in handles {
+                let _ = handle.join();
+            }
+        });
     }
 }
 
@@ -1812,24 +2383,44 @@ fn composite_nearest_with_format(
             return;
         }
     }
+    let inv_w = 1.0 / width;
+    let inv_h = 1.0 / height;
+    let skip_zero_source_alpha = can_skip_zero_source_alpha(blend_mode, alpha_scale);
+    let max_sx = src.width.saturating_sub(1) as f32;
+    let max_sy = src.height.saturating_sub(1) as f32;
+    let src_wu = src.width as usize;
+    let dst_wu = dst.width as usize;
+    let src_px = src.rgba.as_chunks::<4>().0;
+    let dst_px = dst.rgba.as_chunks_mut::<4>().0;
     for dy in y0..y1 {
-        let v = ((dy as f32 + 0.5 - y) / height).clamp(0.0, 0.999_999);
-        let sy = (src_y + v * src_height).clamp(0.0, src.height.saturating_sub(1) as f32) as u32;
+        let v = ((dy as f32 + 0.5 - y) * inv_h).clamp(0.0, 0.999_999);
+        let sy = (src_y + v * src_height).clamp(0.0, max_sy) as usize;
+        let src_row = &src_px[sy * src_wu..];
+        let dst_row = &mut dst_px[dy as usize * dst_wu..];
         for dx in x0..x1 {
-            let u = ((dx as f32 + 0.5 - x) / width).clamp(0.0, 0.999_999);
-            let sx = (src_x + u * src_width).clamp(0.0, src.width.saturating_sub(1) as f32) as u32;
-            let src_i = ((sy * src.width + sx) * 4) as usize;
-            let dst_i = ((dy as u32 * dst.width + dx as u32) * 4) as usize;
-            let mut sample: [u8;4]=src.rgba[src_i..src_i+4].try_into().unwrap();
-            if ignore_source_alpha {sample[3]=255;}
-            blend_pixel_native(
-                &mut dst.rgba[dst_i..dst_i + 4],
-                &sample,
-                alpha_scale,
-                blend_mode,
-            );
+            let u = ((dx as f32 + 0.5 - x) * inv_w).clamp(0.0, 0.999_999);
+            let sx = (src_x + u * src_width).clamp(0.0, max_sx) as usize;
+            let mut sample = src_row[sx];
+            if ignore_source_alpha {
+                sample[3] = 255;
+            }
+            if sample[3] != 0 || !skip_zero_source_alpha {
+                composite_native_rgba(&mut dst_row[dx as usize], sample, alpha_scale, blend_mode);
+            }
         }
     }
+}
+
+fn can_skip_zero_source_alpha(blend_mode: i32, opacity: f32) -> bool {
+    // Preserve the reference compositor's behavior when zero times opacity is NaN.
+    !opacity.is_nan()
+        && matches!(
+            classify_native_blend(blend_mode),
+            NativeBlendPath::DefaultCopy
+                | NativeBlendPath::Additive
+                | NativeBlendPath::Subtractive
+                | NativeBlendPath::Unrecovered(_)
+        )
 }
 
 fn blend_pixel_native(dst: &mut [u8], src: &[u8], alpha_scale: f32, blend_mode: i32) {
@@ -1886,13 +2477,19 @@ mod font_session_tests {
         let before = SESSION_FONT.with(|font| font.borrow().is_some());
         {
             let _session = enter_font_session(&font);
+            for _ in 0..100 {
+                assert_eq!(
+                    glyph_advance('A', 20.0, 100.0),
+                    glyph_advance('A', 20.0, 100.0)
+                );
+            }
             assert!(take_raster_error().is_none());
-            check_session_coverage("\u{10ffff}");
+            assert!(resolve_glyph(&font, '\u{10ffff}').missing);
             record_raster_error("outer");
             with_font(&font, || {
                 assert!(!take_missing_glyphs());
                 assert!(take_raster_error().is_none());
-                check_session_coverage("\u{10ffff}");
+                assert!(resolve_glyph(&font, '\u{10ffff}').missing);
                 record_raster_error("inner");
             });
             assert!(take_missing_glyphs());
@@ -1906,18 +2503,33 @@ mod font_session_tests {
     }
 
     #[test]
+    fn latin_glyph_advances_stay_proportional() {
+        let font = ethornell_render::FontProvider::load_system_cjk_font().expect("system CJK font");
+        let _session = enter_font_session(&font);
+        let size = 40.0;
+        let i = glyph_advance('i', size, 100.0);
+        let m = glyph_advance('m', size, 100.0);
+        assert!(i < size * 0.5, "narrow glyph was padded to half an em: {i}");
+        assert!(m > i);
+        let mut image = new_raster(400, 80).unwrap();
+        let (end_x, _) =
+            rasterize_bitmap_text(&mut image, "im", 0, 0, size, 0.0, 100.0, [1.0; 4]);
+        assert_eq!(end_x, measure_text_advance("im", size, 0.0));
+    }
+
+    #[test]
     fn cpu_bitmap_node_and_placed_glyph_paths_report_missing_coverage() {
         let font = ethornell_render::FontProvider::load_system_cjk_font().expect("system CJK font");
         let incomplete = missing_font(&font);
         with_font(&incomplete, || {
-            direct_text_glyph_cell(u32::from(b'A'), 20, false, Some(&incomplete), crate::localization::DisplayEncoding::Cp932);
+            direct_text_glyph_cell(BitmapTextGlyph::Native(u32::from(b'A')), 20, false);
             assert!(take_missing_glyphs());
-            glyph_advance(Some(&incomplete), 'A', 20.0, 100.0);
+            glyph_advance('A', 20.0, 100.0);
             assert!(take_missing_glyphs());
         });
         with_font(&font, || {
             let mut image = new_raster(40, 40).unwrap();
-            rasterize_bitmap_text(&mut image, Some(&font), "\u{10ffff}", 0, 0, 20.0, 0.0, 100.0, [1.0; 4]);
+            rasterize_bitmap_text(&mut image, "\u{10ffff}", 0, 0, 20.0, 0.0, 100.0, [1.0; 4]);
             assert!(take_missing_glyphs());
             let node = crate::text::RuntimeTextNode {
                 text: "\u{10ffff}".into(),
@@ -1937,7 +2549,6 @@ mod font_session_tests {
             };
             draw_text_node(
                 &mut image,
-                Some(&font),
                 &node,
                 crate::text::RuntimeFormattedTextLayout::plain(&node),
                 TextNodeShadow::Default(None),
@@ -1950,15 +2561,32 @@ mod font_session_tests {
                 x: 0.0,
                 y: 0.0,
             };
-            rasterize_placed_glyphs(&mut image, Some(&font), &[glyph], 20.0, [1.0; 4], &|_| None);
+            rasterize_placed_glyphs(&mut image, &[glyph], 20.0, [1.0; 4], &|_| None);
             assert!(take_missing_glyphs());
         });
         with_font(&font, || {
-            glyph_advance(Some(&font), 'A', 20.0, 100.0);
+            glyph_advance('A', 20.0, 100.0);
             assert!(
                 !take_missing_glyphs(),
                 "previous session must not poison this font"
             );
+        });
+    }
+
+    #[cfg(target_os = "ios")]
+    #[test]
+    fn ios_cpu_text_uses_the_fallback_face_for_layout_and_drawing() {
+        let font = FontFallback::ios_primary(true).unwrap();
+        let incomplete = missing_font(&font);
+        let fallback = FontFallback::ios(true, true);
+        with_font_fallback(&incomplete, &fallback, || {
+            let text = "A♪♥ゔ";
+            let mut image = new_raster(160, 40).unwrap();
+            let (end_x, _) =
+                rasterize_bitmap_text(&mut image, text, 0, 0, 20.0, 0.0, 100.0, [1.0; 4]);
+            assert_eq!(end_x, measure_text_advance(text, 20.0, 0.0));
+            assert!(end_x > 0 && image.rgba.chunks_exact(4).any(|pixel| pixel[3] != 0));
+            assert!(!take_missing_glyphs());
         });
     }
 
@@ -1967,10 +2595,10 @@ mod font_session_tests {
         assert!(raster_byte_len(u32::MAX, u32::MAX).is_err());
         assert!(new_raster(u32::MAX, u32::MAX).is_none());
         assert!(take_raster_error().is_some());
-        assert!(direct_text_glyph_cell(65, u32::MAX, false, None, crate::localization::DisplayEncoding::Cp932).is_empty());
+        assert!(direct_text_glyph_cell(BitmapTextGlyph::Native(65), u32::MAX, false).is_empty());
         assert!(take_raster_error().is_some());
         assert!(
-            layout_direct_bitmap_text(b"A", None, crate::localization::DisplayEncoding::Cp932, i32::MAX, i32::MAX, u32::MAX, false, i32::MAX, 0, 1, 1)
+            layout_direct_bitmap_text(BitmapText::ShiftJis(b"A"), i32::MAX, i32::MAX, u32::MAX, false, i32::MAX, 0, 1, 1)
                 .0
                 .is_empty()
         );
@@ -2100,6 +2728,116 @@ mod native_compositor_tests {
     }
 
     #[test]
+    fn constant_interpolation_uses_transparent_source_color() {
+        let source = pixel(200, 0, 0, 0);
+        let background = pixel(0, 0, 255, 255);
+        let expected = [100, 0, 127, 127];
+        let mut nearest = background.clone();
+        composite_nearest(
+            &mut nearest,
+            &source,
+            0.0,
+            0.0,
+            1.0,
+            1.0,
+            0.0,
+            0.0,
+            1.0,
+            1.0,
+            0.5,
+            0xf0,
+            None,
+        );
+        assert_eq!(nearest.rgba, expected);
+
+        for linear_sampling in [false, true] {
+            let mut affine = background.clone();
+            composite_affine_mode5(
+                &mut affine,
+                &source,
+                [[0.0, 0.0], [0.0, 1.0], [1.0, 1.0], [1.0, 0.0]],
+                0.0,
+                0.0,
+                1.0,
+                1.0,
+                0.5,
+                0xf0,
+                None,
+                linear_sampling,
+                false,
+            );
+            assert_eq!(affine.rgba, expected, "linear_sampling={linear_sampling}");
+        }
+    }
+
+    #[test]
+    fn zero_source_alpha_fast_paths_match_the_reference_blender() {
+        let samples = [[200, 20, 40, 0], [10, 20, 30, 128]];
+        let background_pixel = [33, 65, 127, 191];
+        let background = DecodedImage {
+            width: 2,
+            height: 1,
+            rgba: background_pixel.repeat(2),
+        };
+        let source = DecodedImage {
+            width: 2,
+            height: 1,
+            rgba: samples.concat(),
+        };
+        // A wide source exercises the floating-point affine fallback.
+        let mut wide_source = source.clone();
+        wide_source.width = 16_385;
+        wide_source.rgba.resize(wide_source.width as usize * 4, 0);
+        for blend_mode in [128, 2, 3, 0xf0, 1] {
+            for opacity in [0.0, 0.5, 1.0, f32::NAN] {
+                for ignore_source_alpha in [false, true] {
+                    let expected = samples.map(|mut sample| {
+                        if ignore_source_alpha {
+                            sample[3] = 255;
+                        }
+                        let mut destination = background_pixel;
+                        ethornell_core::composite_native_rgba(
+                            &mut destination,
+                            sample,
+                            opacity,
+                            blend_mode,
+                        );
+                        destination
+                    });
+                    let expected = expected.as_flattened();
+                    let mut nearest = background.clone();
+                    super::composite_nearest_with_format(
+                        &mut nearest, &source, 0.0, 0.0, 2.0, 1.0, 0.0, 0.0, 2.0, 1.0,
+                        opacity, blend_mode, None, ignore_source_alpha,
+                    );
+                    assert_eq!(
+                        nearest.rgba, expected,
+                        "nearest: mode={blend_mode:#x}, opacity={opacity}, ignore_source_alpha={ignore_source_alpha}",
+                    );
+
+                    for source in [&source, &wide_source] {
+                        for linear_sampling in [false, true] {
+                            let mut affine = background.clone();
+                            composite_affine_mode5(
+                                &mut affine,
+                                source,
+                                [[0.0, 0.0], [0.0, 1.0], [2.0, 1.0], [2.0, 0.0]],
+                                0.0, 0.0, 2.0, 1.0, opacity, blend_mode, None,
+                                linear_sampling, ignore_source_alpha,
+                            );
+                            assert_eq!(
+                                affine.rgba, expected,
+                                "affine: mode={blend_mode:#x}, opacity={opacity}, ignore_source_alpha={ignore_source_alpha}, linear_sampling={linear_sampling}, source_width={}",
+                                source.width,
+                            );
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
     fn compositor_respects_surface_clip() {
         let mut destination = DecodedImage {
             width: 2,
@@ -2199,7 +2937,6 @@ mod styled_text_snapshot_tests {
 
         draw_text_node(
             &mut image,
-            Some(&font),
             &node,
             layout,
             TextNodeShadow::Message(Some(glow)),
@@ -2236,6 +2973,7 @@ mod styled_text_snapshot_tests {
                     packed_rgb: Some(0xff0000),
                     bold: true,
                     italic: true,
+                    ..RuntimeTextStyle::default()
                 },
             }],
         };
@@ -2245,8 +2983,13 @@ mod styled_text_snapshot_tests {
             height: 64,
             rgba: vec![0; 128 * 64 * 4],
         };
-        let font = super::load_default_font().unwrap();
-        draw_text_node(&mut image, Some(&font), &node, layout, TextNodeShadow::Default(None), None);
+        draw_text_node(
+            &mut image,
+            &node,
+            layout,
+            TextNodeShadow::Default(None),
+            None,
+        );
         assert!(
             image
                 .rgba
@@ -2282,8 +3025,7 @@ mod glyph_record_tests {
             x: 5.0,
             y: 5.0,
         };
-        let font = super::load_default_font();
-        rasterize_placed_glyph_records(&mut image, font.as_ref(), 2, &[glyph], 20.0, [1.0; 4], &|_| None, shadow);
+        rasterize_placed_glyph_records(&mut image, 2, &[glyph], 20.0, [1.0; 4], &|_| None, shadow);
         image
     }
 
@@ -2336,7 +3078,7 @@ mod glyph_record_tests {
 
 #[cfg(test)]
 mod direct_bitmap_text_tests {
-    use super::layout_direct_bitmap_text;
+    use super::{BitmapText, layout_direct_bitmap_text};
 
     fn sjis(text: &str) -> Vec<u8> {
         encoding_rs::SHIFT_JIS.encode(text).0.into_owned()
@@ -2345,25 +3087,25 @@ mod direct_bitmap_text_tests {
     #[test]
     fn styled_text_uses_width_color_native_wrapping_and_plain_strings() {
         let font=super::load_default_font().expect("test requires session font");let _session=super::enter_font_session(&font);
-        let (glyphs,advance)=super::layout_styled_bitmap_text(b"AA\nA",[0,0],20,200,false,false,0x123456,false,0,[200,100]);
+        let (glyphs,advance)=super::layout_styled_bitmap_text(BitmapText::ShiftJis(b"AA\nA"),[0,0],20,200,false,false,0x123456,false,0,[200,100]);
         assert_eq!(advance,40);assert_eq!((glyphs[1].x,glyphs[2].y),(20,20));
         assert!(glyphs.iter().flat_map(|g|g.cell.rgba.as_chunks::<4>().0).any(|p|p[3]>0&&p[..3]==[0x12,0x34,0x56]));
-        let (wrapped,lines)=super::layout_styled_bitmap_text(b"AAA",[0,0],20,200,false,false,0x123456,true,50,[70,100]);
+        let (wrapped,lines)=super::layout_styled_bitmap_text(BitmapText::ShiftJis(b"AAA"),[0,0],20,200,false,false,0x123456,true,50,[70,100]);
         assert_eq!(lines,3);assert_eq!(wrapped.iter().map(|g|g.y).collect::<Vec<_>>(),[0,30,60]);
-        let (_,literal)=super::layout_styled_bitmap_text(b"<b>",[0,0],20,200,false,false,0xFFFFFF,false,0,[200,100]);assert_eq!(literal,60);
+        let (_,literal)=super::layout_styled_bitmap_text(BitmapText::ShiftJis(b"<b>"),[0,0],20,200,false,false,0xFFFFFF,false,0,[200,100]);assert_eq!(literal,60);
     }
 
     #[test]
     fn cells_are_fixed_width_and_stop_at_the_first_invisible_glyph() {
         let (glyphs, advance) =
-            layout_direct_bitmap_text(&sjis("あa"), None, crate::localization::DisplayEncoding::Cp932, 0, 0, 12, false, 1, 0xFFFFFF, 100, 20);
+            layout_direct_bitmap_text(BitmapText::ShiftJis(&sjis("あa")), 0, 0, 12, false, 1, 0xFFFFFF, 100, 20);
         assert_eq!(glyphs.len(), 2);
         assert_eq!((glyphs[0].x, glyphs[0].cell.width), (0, 12));
         assert_eq!((glyphs[1].x, glyphs[1].cell.width), (13, 6));
         assert_eq!(advance, 13 + 7);
         // The third glyph starts at x=30, past a 30-pixel bitmap: stop.
         let (glyphs, advance) =
-            layout_direct_bitmap_text(&sjis("あいう"), None, crate::localization::DisplayEncoding::Cp932, 0, 0, 12, false, 3, 0xFFFFFF, 30, 20);
+            layout_direct_bitmap_text(BitmapText::ShiftJis(&sjis("あいう")), 0, 0, 12, false, 3, 0xFFFFFF, 30, 20);
         assert_eq!(glyphs.len(), 2);
         assert_eq!(advance, 30);
     }
@@ -2371,30 +3113,41 @@ mod direct_bitmap_text_tests {
     #[test]
     fn control_codes_wrap_and_set_the_line_pitch() {
         let (glyphs, _) =
-            layout_direct_bitmap_text(&sjis("\u{4}あいう"), None, crate::localization::DisplayEncoding::Cp932, 0, 0, 12, false, 0, 0, 30, 60);
+            layout_direct_bitmap_text(BitmapText::ShiftJis(&sjis("\u{4}あいう")), 0, 0, 12, false, 0, 0, 30, 60);
         assert_eq!((glyphs[2].x, glyphs[2].y), (0, 12));
         let mut bytes = vec![3, 150];
         bytes.extend(sjis("あ\nあ"));
-        let (glyphs, _) = layout_direct_bitmap_text(&bytes, None, crate::localization::DisplayEncoding::Cp932, 5, 0, 12, false, 0, 0, 40, 80);
+        let (glyphs, _) = layout_direct_bitmap_text(BitmapText::ShiftJis(&bytes), 5, 0, 12, false, 0, 0, 40, 80);
         assert_eq!((glyphs[1].x, glyphs[1].y), (5, 18));
+    }
+
+    #[test]
+    fn bitmap_text_keeps_unmappable_characters_in_full_cells() {
+        assert!(encoding_rs::SHIFT_JIS.encode("简").2);
+        super::with_bitmap_text("简a", |mut text| {
+            let (glyph, full_width) = text.next().unwrap();
+            assert_eq!(glyph.text(), "简");
+            assert!(full_width);
+
+            let (direct, advance) = layout_direct_bitmap_text(
+                BitmapText::Unicode("简a"), 0, 0, 12, false, 0, 0xffffff, 80, 20,
+            );
+            assert_eq!(advance, 18);
+            assert_eq!(direct.iter().map(|glyph| glyph.x).collect::<Vec<_>>(), [0, 12]);
+
+            let (_, advance) = super::layout_styled_bitmap_text(
+                BitmapText::Unicode("简a"), [0, 0], 12, 100, false, false,
+                0xffffff, false, 0, [80, 20],
+            );
+            assert_eq!(advance, 18);
+        });
     }
 
     #[test]
     fn angle_brackets_are_glyphs_not_markup() {
         let (glyphs, advance) =
-            layout_direct_bitmap_text(b"<b>x</b>", None, crate::localization::DisplayEncoding::Cp932, 0, 0, 12, false, 0, 0, 80, 20);
+            layout_direct_bitmap_text(BitmapText::ShiftJis(b"<b>x</b>"), 0, 0, 12, false, 0, 0, 80, 20);
         assert_eq!(glyphs.len(), 8);
         assert_eq!(advance, 48);
-    }
-
-    #[test]
-    fn gbk_double_byte_cells_do_not_become_cp932_halfwidth_pairs() {
-        let (glyphs, advance) = layout_direct_bitmap_text(
-            b"\xD6\xD0\xCE\xC4", None, crate::localization::DisplayEncoding::Gbk,
-            0, 0, 12, false, 0, 0xFFFFFF, 80, 20,
-        );
-        assert_eq!(glyphs.len(), 2);
-        assert!(glyphs.iter().all(|glyph| glyph.cell.width == 12));
-        assert_eq!(advance, 24);
     }
 }

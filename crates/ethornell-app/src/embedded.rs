@@ -1,4 +1,4 @@
-//! Windowless frontend for the original BGI runtime and GPU compositor.
+//! Windowless frontend for the original BGI runtime and CPU presenter.
 use super::*;
 use std::cell::RefCell;
 use std::rc::Rc;
@@ -129,8 +129,8 @@ pub enum Input {
 
 pub struct Embedded {
     runtime: RuntimeEngine,
-    renderer: Renderer<'static>,
-    textures: BTreeMap<String, CachedGraphTexture>,
+    presenter: presentation::CpuPresenter,
+    font: ab_glyph::FontArc,
     audio: AudioSystem,
     input: VecDeque<RuntimeInputEvent>,
     host: Rc<RefCell<dyn HostWindow>>,
@@ -146,23 +146,20 @@ impl Embedded {
             if host.borrow().cancelled() { Err(EthornellError::Other("open cancelled".into())) } else { Ok(()) }
         };
         check_cancelled()?;
-        let font = Some(match display.load_font(root)? {
+        let encodings = GameEncodings::read(root)?.with_desktop_override(display.text_encoding)?;
+        let font = match display.load_font(root)? {
             Some(font) => font,
-            None => snapshot::load_default_font()?,
-        });
-        let manager = ResourceManager::open_game(root)?;
+            None => snapshot::load_game_font(root, encodings.use_cjk_font())?,
+        };
+        let manager = encodings.open_game(root)?.for_native_bootstrap(None)?;
         check_cancelled()?;
         let bytes = manager.read_decoded_from_archive("system.arc", "ipl._bp")?;
         check_cancelled()?;
         let native_root = game_root_path(&manager);
-        let mut runtime = RuntimeEngine::new("system.arc:ipl._bp", &bytes, manager, native_root, trace, fail_on_stub, true, display.text_encoding.encoding());
-        runtime.api.display_encoding = display.text_encoding;
-        runtime.api.display_font = font.clone();
-        check_cancelled()?;
-        let width = runtime.api.screen_width.max(1) as u32;
-        let height = runtime.api.screen_height.max(1) as u32;
-        let renderer = pollster::block_on(Renderer::offscreen(width, height, font))?;
-        runtime.api.display_adapter_description = renderer.adapter_name().to_owned();
+        let runtime = RuntimeEngine::new(
+            "system.arc:ipl._bp", &bytes, manager, native_root,
+            trace, fail_on_stub, true, encodings,
+        )?;
         check_cancelled()?;
         let audio = AudioSystem::new()?;
         check_cancelled()?;
@@ -176,11 +173,13 @@ impl Embedded {
         }
         check_cancelled()?;
         DIALOG.with(|slot| *slot.borrow_mut() = Some(DialogBridge { host: host.clone(), error: None }));
-        Ok(Self { runtime, renderer, textures: BTreeMap::new(), audio, input: VecDeque::new(), host,
+        Ok(Self { runtime, presenter: presentation::CpuPresenter::default(), font, audio, input: VecDeque::new(), host,
             suspended_audio: Vec::new(), paused: false, suspended: false, last_frame: Instant::now() })
     }
 
-    pub fn dimensions(&self) -> (u32, u32) { self.renderer.surface_size() }
+    pub fn dimensions(&self) -> (u32, u32) {
+        (self.runtime.api.screen_width.max(1) as u32, self.runtime.api.screen_height.max(1) as u32)
+    }
     pub fn is_paused(&self) -> bool { self.paused || self.suspended }
     pub fn is_finished(&self) -> bool { self.runtime.api.quit_requested }
     pub fn shutdown(&mut self) -> Result<()> { self.audio.shutdown() }
@@ -256,6 +255,7 @@ impl Embedded {
 
     /// One original cooperative scheduler pass; called by the core-owned loop.
     pub fn tick(&mut self) -> Result<Option<Frame>> {
+        let _font = snapshot::enter_font_session(&self.font);
         let now = Instant::now();
         let elapsed = now.saturating_duration_since(self.last_frame).as_millis().min(u64::MAX as u128) as u64;
         self.last_frame = now;
@@ -279,14 +279,12 @@ impl Embedded {
         if width > 16384 || height > 16384 || u64::from(width) * u64::from(height) * 4 > 512 * 1024 * 1024 {
             return Err(EthornellError::Other("native frame exceeds host surface limits".into()));
         }
-        if self.renderer.surface_size() != (width, height) { self.renderer.try_resize(width, height)?; }
-        self.renderer.set_virtual_size(width as f32, height as f32);
-        let commands = crate::frame_presenter::prepare_frame(&mut self.renderer, &self.runtime.api, &mut self.textures)?;
-        self.renderer.submit(&commands);
-        let host = &self.host;
-        let rgba = self.renderer.capture_rgba(|| host.borrow().cancelled())?;
-        self.runtime.api.presentation_state = self.runtime.api.engine_time_ms.min(i32::MAX as u64) as i32;
-        Ok(Some(Frame { width, height, rgba }))
+        let framebuffer = &self.presenter.frame(api).framebuffer;
+        Ok(Some(Frame {
+            width: framebuffer.width,
+            height: framebuffer.height,
+            rgba: framebuffer.rgba.clone(),
+        }))
     }
 
     fn apply_window_requests(&mut self) -> Result<()> {

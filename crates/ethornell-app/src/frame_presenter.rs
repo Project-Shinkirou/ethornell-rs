@@ -5,6 +5,75 @@ use ethornell_render::TextGlow;
 const MAX_FRAME_ITEMS: usize = 65_536;
 const MAX_FRAME_TEXTURE_BYTES: usize = 256 * 1024 * 1024;
 const MAX_FRAME_TEXT_BYTES: usize = 8 * 1024 * 1024;
+const TEXTURE_CACHE_GRACE_FRAMES: u64 = 120;
+
+#[derive(Default)]
+pub(crate) struct GpuPresenter {
+    schedule: presentation::FrameSchedule,
+    scene: Vec<RenderCommand>,
+    movie_texture: Option<(String, CachedGraphTexture)>,
+    frame_counter: u64,
+}
+
+fn clear_frame() -> Vec<RenderCommand> {
+    vec![RenderCommand::Clear { color: [0.0, 0.0, 0.0, 1.0] }]
+}
+
+/// Keep the last submitted scene while global DirectShow samples own the
+/// presentation surface. Bitmap-backed samples remain ordinary scene inputs.
+pub(crate) fn prepare_frame(
+    renderer: &mut Renderer<'_>,
+    api: &mut RuntimeTraceApi,
+    textures: &mut BTreeMap<String, CachedGraphTexture>,
+    presenter: &mut GpuPresenter,
+) -> Result<Option<Vec<RenderCommand>>> {
+    let plan = presenter.schedule.plan(api);
+    if !plan.present {
+        return Ok(None);
+    }
+    presenter.frame_counter = presenter.frame_counter.saturating_add(1);
+    if plan.refresh_scene {
+        presenter.scene = prepare_scene_frame(renderer, api, textures, presenter.frame_counter)?;
+    }
+    let commands = if plan.movie_active {
+        let mut commands = clear_frame();
+        if let Some(item) = api.directshow_movie_draw_item() {
+            let image = api.graph_images.get(&item.key).expect("movie draw image");
+            check_frame_budget(2, image_bytes(image)?, 0)?;
+            let revision = api.graph_image_revision(&item.key);
+            if presenter.movie_texture.as_ref().is_some_and(|(key, _)| *key != item.key)
+                && let Some((_, old)) = presenter.movie_texture.take()
+            {
+                renderer.remove_texture(old.handle.id);
+            }
+            match presenter.movie_texture.as_mut() {
+                Some((_, cached)) if cached.revision != revision => {
+                    cached.handle = renderer.update_opaque_rgba(&cached.handle, image)?;
+                    cached.revision = revision;
+                }
+                Some(_) => {}
+                None => {
+                    presenter.movie_texture = Some((item.key.clone(), CachedGraphTexture {
+                        handle: renderer.insert_opaque_rgba(image)?,
+                        revision,
+                        last_used_frame: presenter.frame_counter,
+                        bytes: image.rgba.len(),
+                    }));
+                }
+            }
+            let (_, cached) = presenter.movie_texture.as_ref().expect("movie texture");
+            commands.push(texture_command(&item, &cached.handle, graph_render_z(item.z)));
+        }
+        commands
+    } else {
+        if let Some((_, old)) = presenter.movie_texture.take() {
+            renderer.remove_texture(old.handle.id);
+        }
+        if presenter.scene.is_empty() { clear_frame() } else { presenter.scene.clone() }
+    };
+    presenter.schedule.commit(plan);
+    Ok(Some(commands))
+}
 
 fn check_frame_budget(count: usize, texture_bytes: usize, text_bytes: usize) -> Result<()> {
     if count > MAX_FRAME_ITEMS
@@ -44,10 +113,11 @@ fn validate_text(text: &str, size: f32) -> Result<()> {
 /// One compositor for the window and host-driven frontends. Texture revisions,
 /// flattened display priority, bitmap alpha/blending, clipped text and ruby all
 /// originate in the same native display tree.
-pub(crate) fn prepare_frame(
+fn prepare_scene_frame(
     renderer: &mut Renderer<'_>,
-    api: &RuntimeTraceApi,
+    api: &mut RuntimeTraceApi,
     textures: &mut BTreeMap<String, CachedGraphTexture>,
+    frame_counter: u64,
 ) -> Result<Vec<RenderCommand>> {
     // Validate source budgets before changing caches or submitting any work.
     // Renderer owns backend/device-specific texture-size checks.
@@ -56,8 +126,14 @@ pub(crate) fn prepare_frame(
         0,
         0,
     )?;
+    api.materialize_active_draw_images();
     let mut items = api.graph_output_draw_items();
-    items.extend(api.directshow_movie_draw_item());
+    items.extend(api.native_control_draw_items());
+    for item in &items {
+        if !api.graph_images.contains_key(&item.key) {
+            api.ensure_graph_image_materialized(&item.key);
+        }
+    }
     let used = items
         .iter()
         .map(|i| i.key.as_str())
@@ -95,35 +171,71 @@ pub(crate) fn prepare_frame(
         }
     }
     check_frame_budget(command_count, texture_bytes, text_bytes.saturating_mul(2))?;
+    // Console backends have finite texture slots that can fill before the
+    // byte budget is reached. Free unused slots before uploading this scene.
+    // The desktop grace window avoids reuploading sprites that flicker.
+    let retain_idle_textures =
+        !cfg!(any(feature = "console", target_os = "horizon", target_os = "vita"));
     let obsolete = textures
-        .keys()
-        .filter(|k| !used.contains(k.as_str()))
-        .cloned()
+        .iter()
+        .filter(|(k, cached)| {
+            !used.contains(k.as_str())
+                && (!retain_idle_textures
+                    || !api.graph_images.contains_key(k.as_str())
+                    || frame_counter.saturating_sub(cached.last_used_frame)
+                        > TEXTURE_CACHE_GRACE_FRAMES)
+        })
+        .map(|(k, _)| k.clone())
         .collect::<Vec<_>>();
     for key in obsolete {
         if let Some(cached) = textures.remove(&key) {
             renderer.remove_texture(cached.handle.id);
         }
     }
-    for key in used {
-        let Some(image) = api.graph_images.get(key) else {
+    for key in &used {
+        let Some(image) = api.graph_images.get(*key) else {
             continue;
         };
         let revision = api.graph_image_revision(key);
-        match textures.get_mut(key) {
+        let bytes = image.rgba.len();
+        match textures.get_mut(*key) {
             Some(cached) if cached.revision != revision => {
                 cached.handle = renderer.update_rgba(&cached.handle, image)?;
                 cached.revision = revision;
+                cached.last_used_frame = frame_counter;
+                cached.bytes = bytes;
             }
-            Some(_) => {}
+            Some(cached) => {
+                cached.last_used_frame = frame_counter;
+            }
             None => {
                 textures.insert(
-                    key.to_owned(),
+                    (*key).to_owned(),
                     CachedGraphTexture {
                         handle: renderer.insert_rgba(image)?,
                         revision,
+                        last_used_frame: frame_counter,
+                        bytes,
                     },
                 );
+            }
+        }
+    }
+    let mut cached_bytes: usize = textures.values().map(|c| c.bytes).sum();
+    if cached_bytes > MAX_FRAME_TEXTURE_BYTES {
+        let mut unused_lru = textures
+            .iter()
+            .filter(|(k, _)| !used.contains(k.as_str()))
+            .map(|(k, c)| (c.last_used_frame, k.clone()))
+            .collect::<Vec<_>>();
+        unused_lru.sort_unstable_by_key(|(frame, _)| *frame);
+        for (_, key) in unused_lru {
+            if cached_bytes <= MAX_FRAME_TEXTURE_BYTES {
+                break;
+            }
+            if let Some(cached) = textures.remove(&key) {
+                cached_bytes = cached_bytes.saturating_sub(cached.bytes);
+                renderer.remove_texture(cached.handle.id);
             }
         }
     }
@@ -147,30 +259,13 @@ fn compose_commands(
         // Preserve the recovered BackF exception for projected Sprite 5/6:
         // stable renderer z sorting must not undo native display-tree order.
         flattened_z = item.z.max(flattened_z);
-        commands.push(RenderCommand::DrawTexture {
-            texture: texture.id,
-            x: item.x,
-            y: item.y,
-            width: item.width,
-            height: item.height,
-            src_x: item.src_x / texture.width as f32,
-            src_y: item.src_y / texture.height as f32,
-            src_width: item.src_width / texture.width as f32,
-            src_height: item.src_height / texture.height as f32,
-            opacity: item.opacity,
-            ignore_source_alpha: item.ignore_source_alpha,
-            blend_mode: item.blend_mode,
-            rotation_degrees: item.rotation_degrees,
-            destination_quad: item.destination_quad,
-            linear_sampling: item.linear_sampling,
-            clip: item.clip.map(|c| [c.x, c.y, c.width, c.height]),
-            z: graph_render_z(flattened_z),
-        });
+        commands.push(texture_command(&item, texture, graph_render_z(flattened_z)));
     }
     for node in api
         .text_nodes
         .values()
         .filter(|n| api.should_draw_text_node(n))
+        .flat_map(|n| api.presentation_text_nodes(n))
     {
         // compose_commands is also exercised without a GPU in regression tests.
         validate_text(&node.text, node.size)?;
@@ -182,7 +277,7 @@ fn compose_commands(
                 (x, y, api.surface_display_opacity(s))
             })
             .unwrap_or((0.0, 0.0, 1.0));
-        let layout = api.formatted_text_layout(node);
+        let layout = api.formatted_text_layout(&node);
         // Laid-out (window) text starts a line every `layout.line_height`,
         // as the CPU compositor and the ruby above it do.
         let node_line_height = node.formatted_layout.then_some(layout.line_height);
@@ -198,7 +293,7 @@ fn compose_commands(
         color[3] *= parent.2;
         let z = text_render_z(node.z);
         let styles = api
-            .text_node_style_spans(node)
+            .text_node_style_spans(&node)
             .iter()
             .map(|s| TextStyleSpan {
                 start_char: s.start_char,
@@ -215,7 +310,7 @@ fn compose_commands(
                 ..*s
             })
             .collect::<Vec<_>>();
-        let node_shadow = api.text_node_shadow(node);
+        let node_shadow = api.text_node_shadow(&node);
         let mut glow = None;
         match node_shadow {
             TextNodeShadow::Message(Some(effect)) if effect.mode == 2 => {
@@ -279,7 +374,7 @@ fn compose_commands(
             clip,
             z,
         });
-        let mut positioned = node.clone();
+        let mut positioned = (*node).clone();
         positioned.x = x;
         positioned.y = cursor_y;
         for (ruby, x, y, size) in text::ruby_draw_runs(&positioned, layout) {
@@ -352,6 +447,32 @@ fn compose_commands(
     }
     check_frame_budget(commands.len(), 0, text_bytes)?;
     Ok(commands)
+}
+
+fn texture_command(
+    item: &crate::graph::RuntimeGraphDrawItem,
+    texture: &TextureHandle,
+    z: i32,
+) -> RenderCommand {
+    RenderCommand::DrawTexture {
+        texture: texture.id,
+        x: item.x,
+        y: item.y,
+        width: item.width,
+        height: item.height,
+        src_x: item.src_x / texture.width as f32,
+        src_y: item.src_y / texture.height as f32,
+        src_width: item.src_width / texture.width as f32,
+        src_height: item.src_height / texture.height as f32,
+        opacity: item.opacity,
+        ignore_source_alpha: item.ignore_source_alpha,
+        blend_mode: item.blend_mode,
+        rotation_degrees: item.rotation_degrees,
+        destination_quad: item.destination_quad,
+        linear_sampling: item.linear_sampling,
+        clip: item.clip.map(|c| [c.x, c.y, c.width, c.height]),
+        z,
+    }
 }
 
 /// Renderer depth of a graph object at native priority `z`; depths 0 and 1
@@ -434,6 +555,8 @@ mod tests {
                     height: 30,
                 },
                 revision: 1,
+                last_used_frame: 0,
+                bytes: 20 * 30 * 4,
             },
         )]);
         let commands =
@@ -607,5 +730,88 @@ mod tests {
         assert_eq!(color[3], 0.4);
         assert_eq!(*clip, Some([10.0, 20.0, 200.0, 100.0]));
         assert_eq!((*z, *size), (402, 8.0));
+    }
+}
+
+#[cfg(all(test, feature = "console"))]
+mod native_texture_cache_tests {
+    use super::*;
+    use ethornell_render::{FontProvider, NativeDraw, NativeGpu};
+    use std::cell::Cell;
+
+    const SWITCH_TEXTURE_SLOTS: u64 = 4096;
+    thread_local! {
+        static LIVE: Cell<u64> = const { Cell::new(0) };
+        static NEXT: Cell<u64> = const { Cell::new(1) };
+    }
+
+    unsafe extern "C" fn create(_: u32, _: u32, _: *const u8) -> u64 {
+        if LIVE.get() >= SWITCH_TEXTURE_SLOTS {
+            return 0;
+        }
+        LIVE.set(LIVE.get() + 1);
+        let current = NEXT.get();
+        NEXT.set(current + 1);
+        current
+    }
+
+    unsafe extern "C" fn update(_: u64, _: u32, _: u32, _: *const u8) -> i32 {
+        0
+    }
+    unsafe extern "C" fn destroy(_: u64) {
+        LIVE.set(LIVE.get() - 1);
+    }
+    unsafe extern "C" fn begin(_: *const f32) -> i32 {
+        0
+    }
+    unsafe extern "C" fn draw(_: *const NativeDraw) -> i32 {
+        0
+    }
+    unsafe extern "C" fn end() -> i32 {
+        0
+    }
+
+    #[test]
+    fn reclaims_idle_native_textures_before_upload_when_backend_is_full() {
+        let manager = ResourceManager::open_game(env!("CARGO_MANIFEST_DIR")).unwrap();
+        let mut api = RuntimeTraceApi::new(manager);
+        let font = FontProvider::load_system_cjk_font().unwrap();
+        let backend = NativeGpu {
+            create,
+            update,
+            destroy,
+            begin,
+            draw,
+            end,
+        };
+        let mut renderer = Renderer::new_native(1, 1, font, backend).unwrap();
+        let mut textures = BTreeMap::new();
+        let image = DecodedImage {
+            width: 1,
+            height: 1,
+            rgba: vec![16, 32, 64, 255],
+        };
+
+        for id in 0..SWITCH_TEXTURE_SLOTS {
+            let key = format!("verify:old:{id}");
+            textures.insert(
+                key.clone(),
+                CachedGraphTexture {
+                    handle: renderer.insert_rgba(&image).unwrap(),
+                    revision: api.graph_image_revision(&key),
+                    last_used_frame: 1,
+                    bytes: 4,
+                },
+            );
+            api.store_graph_image(key, image.clone());
+        }
+
+        api.store_graph_image("verify:new".into(), image);
+        api.install_native_map_filter_layer(42, "verify:new".into(), 1, 1);
+        assert_eq!(api.graph_output_draw_items().len(), 1);
+        let commands = prepare_scene_frame(&mut renderer, &api, &mut textures, 2).unwrap();
+        assert!(!commands.is_empty());
+        assert!(textures.contains_key("verify:new"));
+        assert_eq!(LIVE.get(), 1);
     }
 }

@@ -16,8 +16,11 @@ struct Graphics {
     window: Arc<dyn Window>,
     texture: Option<TextureHandle>,
     graph_textures: BTreeMap<String, CachedGraphTexture>,
+    presenter: frame_presenter::GpuPresenter,
     /// The game size the window was last fitted to.
     fitted_game_size: Option<(i32, i32)>,
+    /// Last time monitor geometry/refresh rate was polled from the OS.
+    last_monitor_sync: Option<Instant>,
 }
 
 struct WindowApp {
@@ -141,7 +144,9 @@ impl ApplicationHandler for WindowApp {
             window,
             texture,
             graph_textures,
+            presenter,
             fitted_game_size,
+            last_monitor_sync,
         }) = graphics.as_mut()
         else {
             return;
@@ -159,6 +164,7 @@ impl ApplicationHandler for WindowApp {
                 }
             }
             WindowEvent::SurfaceResized(size) => {
+                *last_monitor_sync = None;
                 renderer.resize(size.width, size.height);
                 if let Some(runtime) = runtime.as_mut() {
                     runtime.api.window_surface_width = size.width.min(i32::MAX as u32) as i32;
@@ -166,6 +172,7 @@ impl ApplicationHandler for WindowApp {
                 }
             }
             WindowEvent::Moved(position) => {
+                *last_monitor_sync = None;
                 // WM_WINDOWPOSCHANGING: while Sys81:65 is set, a windowed game
                 // window is put back at the centre of its monitor
                 // (sub_461B40).
@@ -185,6 +192,9 @@ impl ApplicationHandler for WindowApp {
                 }
             }
             WindowEvent::Focused(focused) => {
+                // Alt+Tab away delivers the Alt release to the other window,
+                // so a stale flag would turn the next Enter into Alt+Enter.
+                *alt_held = false;
                 if let Some(runtime) = runtime.as_mut() {
                     runtime
                         .api
@@ -459,29 +469,36 @@ impl ApplicationHandler for WindowApp {
                     runtime
                         .api
                         .sync_host_window_state(focused, window.is_minimized().unwrap_or(false));
-                    // GetAdapterDisplayMode (dword_5177C0..C8): the monitor's
-                    // size and refresh rate (sub_45E9E0).
-                    let video_mode = window
-                        .current_monitor()
-                        .and_then(|monitor| monitor.current_video_mode());
-                    runtime.api.performance_profile.refresh_rate = video_mode
-                        .as_ref()
-                        .and_then(|mode| mode.refresh_rate_millihertz())
-                        .map_or(0, |rate| (u32::from(rate) + 500) / 1000);
-                    if let Some(mode) = video_mode.as_ref() {
-                        runtime.api.desktop_display_size = (mode.size().width, mode.size().height);
+                    // A stable session-local token, never the OS window pointer.
+                    runtime.api.portable_window_identity = 1;
+                    let should_sync_monitors = last_monitor_sync
+                        .is_none_or(|synced| frame_now.saturating_duration_since(synced) >= Duration::from_secs(1));
+                    if should_sync_monitors {
+                        *last_monitor_sync = Some(frame_now);
+                        // GetAdapterDisplayMode (dword_5177C0..C8): the monitor's
+                        // size and refresh rate (sub_45E9E0).
+                        let video_mode = window
+                            .current_monitor()
+                            .and_then(|monitor| monitor.current_video_mode());
+                        runtime.api.performance_profile.refresh_rate = video_mode
+                            .as_ref()
+                            .and_then(|mode| mode.refresh_rate_millihertz())
+                            .map_or(0, |rate| (u32::from(rate) + 500) / 1000);
+                        if let Some(mode) = video_mode.as_ref() {
+                            runtime.api.desktop_display_size = (mode.size().width, mode.size().height);
+                        }
+                        // EnumDisplayMonitors (dword_566854) and the current
+                        // monitor for sub_46FE90 / sub_461B40.
+                        let monitor_rect = |monitor: &winit::monitor::MonitorHandle| {
+                            let origin = monitor.position()?;
+                            let size = monitor.current_video_mode()?.size();
+                            Some([origin.x, origin.y, origin.x + size.width as i32, origin.y + size.height as i32])
+                        };
+                        runtime.api.monitor_rects =
+                            window.available_monitors().filter_map(|monitor| monitor_rect(&monitor)).collect();
+                        runtime.api.current_monitor_rect =
+                            window.current_monitor().and_then(|monitor| monitor_rect(&monitor));
                     }
-                    // EnumDisplayMonitors (dword_566854) and the current
-                    // monitor for sub_46FE90 / sub_461B40.
-                    let monitor_rect = |monitor: &winit::monitor::MonitorHandle| {
-                        let origin = monitor.position()?;
-                        let size = monitor.current_video_mode()?.size();
-                        Some([origin.x, origin.y, origin.x + size.width as i32, origin.y + size.height as i32])
-                    };
-                    runtime.api.monitor_rects =
-                        window.available_monitors().filter_map(|monitor| monitor_rect(&monitor)).collect();
-                    runtime.api.current_monitor_rect =
-                        window.current_monitor().and_then(|monitor| monitor_rect(&monitor));
                     if let Ok(position) = window.outer_position() {
                         runtime.api.window_outer_position = (position.x, position.y);
                     }
@@ -556,6 +573,7 @@ impl ApplicationHandler for WindowApp {
                         target.exit();
                         return;
                     }
+                    if let Some(resizable)=runtime.api.pending_window_resizable.take() {window.set_resizable(resizable);}
                     if let Some(title) = runtime.api.pending_window_title.take() {
                         window.set_title(&title);
                     }
@@ -689,24 +707,8 @@ impl ApplicationHandler for WindowApp {
                 if let Some(runtime) = runtime.as_mut() {
                     runtime.api.performance_profile.begin();
                 }
-                // sub_462100: without a due presentation the window shows the
-                // last composed frame again (WM_PAINT path).
-                if runtime.as_mut().is_some_and(|runtime| !runtime.api.take_present_due()) {
-                    if let Some(runtime) = runtime.as_mut() {
-                        runtime.api.performance_profile.end(false);
-                    }
-                    window.pre_present_notify();
-                    if let Err(err) = renderer.render() {
-                        tracing::error!(%err, "render failed");
-                        if let Ok(mut slot) = failure.lock() {
-                            *slot = Some(err.to_string());
-                        }
-                        target.exit();
-                    }
-                    return;
-                }
-                let commands = if let Some(runtime) = runtime.as_ref() {
-                    match frame_presenter::prepare_frame(renderer, &runtime.api, graph_textures) {
+                let commands = if let Some(runtime) = runtime.as_mut() {
+                    match frame_presenter::prepare_frame(renderer, &mut runtime.api, graph_textures, presenter) {
                         Ok(commands) => commands,
                         Err(error) => {
                             if let Ok(mut slot) = failure.lock() {
@@ -754,11 +756,14 @@ impl ApplicationHandler for WindowApp {
                             z: 10,
                         });
                     }
-                    commands
+                    Some(commands)
                 };
-                renderer.submit(&commands);
+                let changed = commands.is_some();
+                if let Some(commands) = commands {
+                    renderer.submit(&commands);
+                }
                 if let Some(runtime) = runtime.as_mut() {
-                    runtime.api.performance_profile.end(true);
+                    runtime.api.performance_profile.end(changed);
                 }
                 window.pre_present_notify();
                 match renderer.render() {
@@ -833,7 +838,9 @@ impl WindowApp {
             window,
             texture,
             graph_textures: BTreeMap::new(),
+            presenter: frame_presenter::GpuPresenter::default(),
             fitted_game_size: None,
+            last_monitor_sync: None,
         })
     }
 }

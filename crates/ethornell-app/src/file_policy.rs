@@ -1,5 +1,7 @@
-//! A scoped per-session policy. Desktop calls have no policy. Host calls install
-//! it with an RAII guard, including during bootstrap and all native dispatch.
+#[cfg(all(fd_policy, any(feature="nfs", feature="smb")))]
+mod network;
+// A scoped per-session policy. Desktop calls have no policy. Host calls install
+// it with an RAII guard, including during bootstrap and all native dispatch.
 use std::{
     cell::RefCell,
     io::{self, Write},
@@ -39,6 +41,8 @@ pub(crate) type WriterLock = ();
 
 #[derive(Clone, Debug)]
 pub(crate) struct FilePolicy {
+    #[cfg(all(fd_policy, any(feature="nfs",feature="smb")))]
+    network:Option<std::sync::Arc<network::NetworkRoot>>,
     pub resource: PathBuf,
     pub user: PathBuf,
     #[cfg(fd_policy)]
@@ -306,6 +310,21 @@ fn case_component(
 
 #[cfg(fd_policy)]
 impl FilePolicy {
+    #[cfg(any(feature="nfs",feature="smb"))]
+    pub(crate) fn from_network_directory(directory:game_network::Directory,user:&Path)->io::Result<Self> {
+        Self::from_network_root(std::sync::Arc::new(network::NetworkRoot::from_directory(directory)?),user)
+    }
+    #[cfg(any(feature="nfs",feature="smb"))]
+    fn from_network_root(network:std::sync::Arc<network::NetworkRoot>,user:&Path)->io::Result<Self> {
+        let parent=user.parent().ok_or_else(||io::Error::other("network game user root needs a parent"))?;
+        let anchor=parent.join(".ethornell-network-resources");
+        std::fs::create_dir_all(&anchor)?;
+        std::fs::create_dir_all(user)?;
+        let mut policy=Self::new(&anchor,user)?;
+        policy.resource=network.mount.path().to_owned();
+        policy.network=Some(network);
+        Ok(policy)
+    }
     #[cfg(fd_policy)]
     pub fn lock_writer(&self) -> io::Result<WriterLock> {
         use std::os::{fd::AsRawFd, unix::fs::OpenOptionsExt};
@@ -344,6 +363,17 @@ impl FilePolicy {
     }
     /// A resource-root file of at most `limit` bytes.
     pub fn read_resource(&self, name: &str, limit: u64) -> io::Result<Vec<u8>> {
+        #[cfg(any(feature="nfs",feature="smb"))]
+        if let Some(net)=&self.network {
+            let budget=||io::Error::new(io::ErrorKind::InvalidData,"network user resource byte budget");
+            use std::io::Read;
+            match self.open_resource(name) {
+                Ok(file)=>{if file.metadata()?.len()>limit{return Err(budget());}let mut bytes=Vec::new();file.take(limit.saturating_add(1)).read_to_end(&mut bytes)?;if bytes.len() as u64>limit{return Err(budget());}return Ok(bytes);},
+                Err(e) if e.kind()==io::ErrorKind::NotFound=>return net.read(name.strip_prefix("bgi-resource/").unwrap_or(name),limit),
+                Err(e)=>return Err(e),
+            }
+        }
+
         use std::io::Read;
         let file = self.open_resource(name)?;
         let budget = || io::Error::new(io::ErrorKind::InvalidData, "resource file budget exceeded");
@@ -410,7 +440,18 @@ impl FilePolicy {
         }
         Ok(dir)
     }
+    #[cfg(all(test, unix))]
     pub fn open_manager(&self) -> ethornell_core::Result<ethornell_archive::ResourceManager> {
+        self.open_manager_with_encoding(encoding_rs::SHIFT_JIS)
+    }
+
+    pub fn open_manager_with_encoding(
+        &self,
+        encoding: &'static encoding_rs::Encoding,
+    ) -> ethornell_core::Result<ethornell_archive::ResourceManager> {
+        #[cfg(any(feature="nfs",feature="smb"))]
+        if let Some(net)=&self.network {return net.manager(&self.resource, encoding);}
+
         use std::io::{Read, Seek, SeekFrom};
         let mut files = Vec::new();
         walk_directory(
@@ -443,13 +484,19 @@ impl FilePolicy {
             },
         )?;
         files.sort_by(|a, b| a.0.cmp(&b.0));
-        ethornell_archive::ResourceManager::from_authorized_files_with_limits(
+        ethornell_archive::ResourceManager::from_authorized_files_with_encoding(
             self.resource.clone(),
             files,
             ethornell_archive::ResourceBudget::android(),
+            encoding,
         )
     }
     pub fn new(resource: &Path, user: &Path) -> io::Result<Self> {
+        #[cfg(any(feature="nfs",feature="smb"))]
+        if resource.to_string_lossy().contains("://") {
+            let network=std::sync::Arc::new(network::NetworkRoot::connect(&resource.to_string_lossy())?);
+            return Self::from_network_root(network,user);
+        }
         fn open_root(path: &Path, stage: u32) -> io::Result<(PathBuf, std::fs::File)> {
             use std::{
                 ffi::CString,
@@ -458,11 +505,28 @@ impl FilePolicy {
                     unix::{ffi::OsStrExt, fs::{OpenOptionsExt, MetadataExt}},
                 },
             };
-            // Resolve a host-authorized alias once (e.g. /sdcard or macOS
-            // /var), then bind every canonical component without following
-            // links. A replaced ancestor cannot redirect the subsequent open.
+            // Resolve a host-authorized alias once, such as /sdcard or /var.
             let absolute = path.canonicalize().map_err(|e|policy_error(stage,e))?;
             let expected = std::fs::metadata(&absolute).map_err(|e|policy_error(stage+1,e))?;
+            let validate_root = |dir: std::fs::File| -> io::Result<std::fs::File> {
+                let bound = dir.metadata().map_err(|e| policy_error(stage + 5, e))?;
+                if !bound.is_dir() || (bound.dev(), bound.ino()) != (expected.dev(), expected.ino()) {
+                    return Err(policy_error(stage + 6, io::Error::from(io::ErrorKind::PermissionDenied)));
+                }
+                Ok(dir)
+            };
+
+            // The iOS sandbox permits opening the final directory in the app's
+            // container but can deny directory descriptors for its ancestors.
+            if cfg!(target_os = "ios") {
+                let dir = std::fs::OpenOptions::new()
+                    .read(true)
+                    .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC)
+                    .open(&absolute)
+                    .map_err(|e| policy_error(stage + 4, e))?;
+                return Ok((absolute, validate_root(dir)?));
+            }
+
             // Android's /data and /data/user/0 can be execute-only to an app.
             // O_RDONLY would require unrelated ancestor listing permission.
             // O_PATH retains only traversal capability; nofollow still rejects
@@ -505,11 +569,7 @@ impl FilePolicy {
             let fd = unsafe {libc::openat(dir.as_raw_fd(),dot.as_ptr(),libc::O_RDONLY|libc::O_DIRECTORY|libc::O_NOFOLLOW|libc::O_CLOEXEC)};
             if fd<0 {return Err(policy_error(stage+4,io::Error::last_os_error()));}
             let dir = unsafe {std::fs::File::from_raw_fd(fd)};
-            let bound = dir.metadata().map_err(|e|policy_error(stage+5,e))?;
-            if !bound.is_dir() || (bound.dev(),bound.ino()) != (expected.dev(),expected.ino()) {
-                return Err(policy_error(stage+6,io::Error::from(io::ErrorKind::PermissionDenied)));
-            }
-            Ok((normalized, dir))
+            Ok((normalized, validate_root(dir)?))
         }
         let (resource, resource_dir) = open_root(resource,101)?;
         let (user, user_dir) = open_root(user,111)?;
@@ -520,6 +580,8 @@ impl FilePolicy {
             ));
         }
         Ok(Self {
+            #[cfg(any(feature="nfs",feature="smb"))]
+            network:None,
             resource,
             user,
             resource_dir: std::sync::Arc::new(resource_dir),
@@ -529,6 +591,9 @@ impl FilePolicy {
     /// ResourceManager caches archive descriptors. Reject links before opening
     /// its index so a game cannot smuggle an outside archive into that cache.
     pub fn validate_resource_tree(&self) -> io::Result<()> {
+        #[cfg(any(feature="nfs",feature="smb"))]
+        if let Some(net)=&self.network {return net.validate();}
+
         walk_directory(
             &self.resource_dir,
             Path::new(""),
@@ -539,6 +604,15 @@ impl FilePolicy {
         )
     }
     pub fn metadata(&self, name: &str) -> Option<PolicyMetadata> {
+        #[cfg(any(feature="nfs",feature="smb"))]
+        if let Some(net)=&self.network {
+            let normalized=name.replace('\\',"/");
+            if let Some(name)=normalized.strip_prefix("bgi-resource/") {return net.metadata(name);}
+            if !normalized.starts_with("bgi-user/") {
+                return self.metadata(&format!("bgi-user/{normalized}")).or_else(||net.metadata(&normalized));
+            }
+        }
+
         let normalized = name.replace('\\', "/");
         let (root, name, explicit) = if let Some(name) = normalized.strip_prefix("bgi-user/") {
             (&self.user_dir, name, true)
@@ -568,6 +642,15 @@ impl FilePolicy {
     pub fn user_metadata(&self,name:&str)->Option<PolicyMetadata> {self.metadata(&user_data_alias(name))}
     pub fn enumerate_user(&self,pattern:&str,recursive:bool,max_count:usize,directories:bool)->io::Result<Vec<String>> {self.enumerate(&user_data_alias(pattern),recursive,max_count,directories)}
     pub fn read_loose(&self, name: &str) -> io::Result<Vec<u8>> {
+        #[cfg(any(feature="nfs",feature="smb"))]
+        if self.network.is_some() {
+            let normalized=name.replace('\\',"/");
+            if let Some(name)=normalized.strip_prefix("bgi-resource/") {return self.read_resource(name,256*1024*1024);}
+            if !normalized.starts_with("bgi-user/") && self.open_relative(&self.user_dir,&normalized,false).is_err_and(|e|e.kind()==io::ErrorKind::NotFound) {
+                return self.read_resource(&normalized,256*1024*1024);
+            }
+        }
+
         use std::io::Read;
         let normalized = name.replace('\\', "/");
         let (file, limit) = if let Some(name) = normalized.strip_prefix("bgi-resource/") {
@@ -609,6 +692,10 @@ impl FilePolicy {
         max_count: usize,
         directories: bool,
     ) -> io::Result<Vec<String>> {
+        #[cfg(any(feature="nfs",feature="smb"))]
+        if let Some(net)=&self.network {
+            if let Some(name)=pattern.replace('\\',"/").strip_prefix("bgi-resource/") {return net.enumerate(name,recursive,max_count,directories);}
+        }
         let normalized = pattern.replace('\\', "/");
         let (base, name) = if let Some(name) = normalized.strip_prefix("bgi-resource/") {
             (&self.resource_dir, name)
@@ -890,7 +977,10 @@ impl FilePolicy {
     pub fn read_resource(&self, _: &str, _: u64) -> io::Result<Vec<u8>> {
         Self::unavailable()
     }
-    pub fn open_manager(&self) -> ethornell_core::Result<ethornell_archive::ResourceManager> {
+    pub fn open_manager_with_encoding(
+        &self,
+        _encoding: &'static encoding_rs::Encoding,
+    ) -> ethornell_core::Result<ethornell_archive::ResourceManager> {
         Err(ethornell_core::EthornellError::Io(io::Error::new(
             io::ErrorKind::Unsupported,
             "restricted host IO unsupported",
@@ -933,6 +1023,48 @@ impl FilePolicy {
 #[cfg(all(test, fd_policy))]
 mod tests {
     use super::*;
+    #[test]
+    fn hosted_archive_members_preserve_raw_bytes_and_exact_paths() {
+        use ethornell_vm::SysApi;
+        let (base, policy) = roots("raw-archive-members");
+        let write_arc = |name: &str, payload: &[u8]| {
+            let path = policy.resource.join(name);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            let mut bytes = b"BURIKO ARC20".to_vec();
+            bytes.extend_from_slice(&1u32.to_le_bytes());
+            let mut entry = [0u8; 0x60];
+            entry[..5].copy_from_slice(b"entry");
+            bytes.extend_from_slice(&entry);
+            bytes.extend_from_slice(&0u32.to_le_bytes());
+            bytes.extend_from_slice(&(payload.len() as u32).to_le_bytes());
+            bytes.extend_from_slice(&[0u8; 24]);
+            bytes.extend_from_slice(payload);
+            std::fs::write(path, bytes).unwrap();
+        };
+        // Raw reads must not interpret even a malformed compressed payload:
+        // the native VM owns decoding and its error/status policy.
+        let packed = b"DSC FORMAT 1.00\0native decoder input";
+        write_arc("system.arc", packed);
+        write_arc("Archive/data01000.arc", packed);
+        write_arc("Other/data01000.arc", b"other member");
+        let manager = policy.open_manager().unwrap();
+        let mut api = super::super::RuntimeTraceApi::new_with_native_root(manager, policy.resource.clone());
+        scope(&policy, || {
+            for archive in ["system.arc", "bgi-resource/system.arc", "Archive\\data01000.arc", "bgi-resource\\archive/DATA01000.arc"] {
+                assert!(api.archive_entry_exists(archive, "entry"), "{archive}");
+                assert_eq!(api.read_archive_entry_raw(archive, "entry").unwrap(), packed, "{archive}");
+            }
+            assert_eq!(api.read_archive_entry_raw("Other/data01000.arc", "entry").unwrap(), b"other member");
+            for denied in ["../Archive/data01000.arc", "bgi-resource/Archive/../Archive/data01000.arc",
+                "bgi-user/Archive/data01000.arc", "/Archive/data01000.arc", "C:/Archive/data01000.arc",
+                "Missing/data01000.arc", ""] {
+                assert!(!api.archive_entry_exists(denied, "entry"), "{denied}");
+                assert!(api.read_archive_entry_raw(denied, "entry").is_none(), "{denied}");
+            }
+        });
+        std::fs::remove_dir_all(base).unwrap();
+    }
+
     #[test]
     fn rejects_escape_forms() {
         for p in [
@@ -1027,6 +1159,71 @@ mod tests {
         std::fs::remove_dir_all(base).unwrap();
     }
     #[test]
+    fn native_userdata_directory_queries_follow_private_saves_across_reopen() {
+        use ethornell_vm::{SysApi, NativeCallFrame, NativeOpcode, Value};
+        let (base, policy) = roots("userdata-reopen");
+        let make_api = |policy: &FilePolicy| {
+            let mut api = super::super::RuntimeTraceApi::new_with_native_root(
+                policy.open_manager().unwrap(), policy.resource.clone());
+            api.host.enabled = true;
+            api
+        };
+        let query = |api: &mut super::super::RuntimeTraceApi, path: &str| {
+            api.call_sys(&mut NativeCallFrame::new(NativeOpcode { group: 0x80, id: 0x2a },
+                vec![Value::Str(path.into())])).unwrap()
+        };
+        let mut api = make_api(&policy);
+        scope(&policy, || {
+            assert_eq!(query(&mut api, "bgi-resource\\UserData"), Value::Int(0));
+            let result = api.call_sys(&mut NativeCallFrame::new(
+                NativeOpcode { group: 0x80, id: 0x28 },
+                vec![Value::Str("bgi-resource\\UserData".into())])).unwrap();
+            assert_eq!(result, Value::Int(1));
+            assert_eq!(query(&mut api, "bgi-resource\\UserData"), Value::Int(1));
+            assert!(api.write_file_bytes("bgi-resource\\UserData/slot.sud", b"session save"));
+        });
+        drop(api);
+        let reopened = FilePolicy::new(&policy.resource, &policy.user).unwrap();
+        let mut api = make_api(&reopened);
+        scope(&reopened, || {
+            for path in ["UserData", "bgi-user\\userdata", "bgi-resource\\USERDATA"] {
+                assert_eq!(query(&mut api, path), Value::Int(1), "{path}");
+                assert!(api.directory_exists(path));
+                assert!(api.probe_directory_writable(path));
+                let attrs = api.call_sys(&mut NativeCallFrame::new(
+                    NativeOpcode { group: 0x80, id: 0x2c },
+                    vec![Value::Str(path.into())])).unwrap();
+                assert_eq!(attrs, Value::Int(0x10));
+            }
+            let attrs = api.call_sys(&mut NativeCallFrame::new(
+                NativeOpcode { group: 0x80, id: 0x2c },
+                vec![Value::Str("bgi-resource\\UserData/slot.sud".into())])).unwrap();
+            assert_eq!(attrs, Value::Int(0x20));
+            assert_eq!(api.read_user_file_bytes("bgi-resource\\UserData/slot.sud").unwrap(), b"session save");
+            assert!(api.file_exists("", "bgi-resource\\UserData/slot.sud"));
+            assert!(api.disk_file_exists("bgi-resource\\UserData/slot.sud"));
+            assert_eq!(api.file_size("", "bgi-resource\\UserData/slot.sud"), 12);
+            assert_eq!(api.read_disk_file("bgi-resource\\UserData/slot.sud").unwrap(), b"session save");
+            assert_eq!(api.load_file_bytes("bgi-resource\\", "UserData/slot.sud").unwrap(), b"session save");
+            for (id, expected) in [(0x34, 1), (0x35, 12)] {
+                let code = [0x80, id, 0x17];
+                let program = ethornell_script::parse_bp_program(Some("saved-file-query".into()), &code);
+                let mut vm = ethornell_vm::Vm::new();
+                vm.start(&program);
+                vm.stack = vec![Value::Int(0), Value::Str("bgi-resource\\UserData/slot.sud".into())];
+                let report = vm.run_loaded(&mut api, &ethornell_vm::VmRunOptions::default());
+                assert_eq!(report.stop_reason, ethornell_vm::VmStopReason::Completed, "{report:?}");
+                assert_eq!(vm.stack, vec![Value::Int(expected)]);
+            }
+            assert!(!api.write_file_bytes("bgi-resource/story.arc", b"denied"));
+        });
+        assert!(!policy.resource.join("UserData").exists());
+        assert_eq!(std::fs::read(policy.user.join("UserData/slot.sud")).unwrap(), b"session save");
+        drop(api);
+        std::fs::remove_dir_all(base).unwrap();
+    }
+
+    #[test]
     fn install_global_database_uses_private_storage_without_importing_original_data() {
         use ethornell_vm::SysApi;
         let (base, p) = roots("global-database");
@@ -1092,6 +1289,43 @@ mod tests {
         std::fs::remove_dir_all(base).unwrap();
     }
     #[test]
+    fn archive_discovery_and_directory_use_resource_root_and_index_order() {
+        use ethornell_vm::SysApi;
+        let (base, p) = roots("archive-enumeration");
+        std::fs::create_dir(p.resource.join("Archive")).unwrap();
+        std::fs::create_dir(p.user.join("Archive")).unwrap();
+        let names = ["AnimationSet000", "Animation000"];
+        let mut arc = b"BURIKO ARC20".to_vec();
+        arc.extend_from_slice(&(names.len() as u32).to_le_bytes());
+        for name in names {
+            let mut record = [0; 128];
+            record[..name.len()].copy_from_slice(name.as_bytes());
+            arc.extend_from_slice(&record);
+        }
+        std::fs::write(p.resource.join("Archive/data06000.arc"), arc).unwrap();
+        std::fs::write(p.user.join("Archive/data06999.arc"), b"user decoy").unwrap();
+        std::fs::write(p.user.join("slot.sav"), b"save").unwrap();
+        let manager = p.open_manager().unwrap();
+        let mut api = super::super::RuntimeTraceApi::new_with_native_root(manager, p.resource.clone());
+        scope(&p, || {
+            assert_eq!(api.enumerate_user_files("Archive\\data06???.arc", false, 0), ["data06000.arc"]);
+            assert_eq!(api.enumerate_native_paths("Archive\\data06???.arc", false, 0, false), ["data06000.arc"]);
+            assert_eq!(api.enumerate_user_files("bgi-user/Archive/*.arc", false, 0), ["data06999.arc"]);
+            assert_eq!(api.enumerate_user_files("*.sav", false, 0), ["slot.sav"]);
+            for archive in ["data06000.arc", "Archive\\DATA06000.arc", "bgi-resource/Archive/data06000.arc"] {
+                assert_eq!(api.archive_entry_names(archive).unwrap(), names);
+            }
+            for denied in ["absent.arc", "../data06000.arc", "/outside/data06000.arc", "bgi-user/Archive/data06000.arc"] {
+                assert!(api.archive_entry_names(denied).is_none(), "{denied}");
+            }
+            for denied in ["../*.arc", "/outside/*.arc", "C:\\outside\\*.arc"] {
+                assert!(api.enumerate_user_files(denied, false, 0).is_empty(), "{denied}");
+            }
+        });
+        std::fs::remove_dir_all(base).unwrap();
+    }
+
+    #[test]
     fn overlay_case_virtual_roots_and_native_file_calls_are_consistent() {
         use ethornell_vm::{NativeCallFrame, NativeOpcode, SysApi, Value};
         let (base, p) = roots("full-chain");
@@ -1134,9 +1368,9 @@ mod tests {
             assert_eq!(
                 api.load_file_bytes("bgi-resource\\", "UserData/Slot.sud")
                     .unwrap(),
-                b"resource"
+                b"user overlay"
             );
-            assert_eq!(api.file_size("bgi-resource\\", "UserData/Slot.sud"), 8);
+            assert_eq!(api.file_size("bgi-resource\\", "UserData/Slot.sud"), 12);
             assert!(api.load_file_bytes("bgi-user\\", "missing").is_none());
             assert!(
                 api.load_file_bytes("/outside", "UserData/Slot.sud")
@@ -1210,7 +1444,7 @@ mod tests {
         std::fs::remove_dir_all(base).unwrap();
     }
     #[test]
-    #[cfg(any(target_os="linux",target_os="android"))]
+    #[cfg(any(target_os = "linux", target_os = "android", target_os = "ios"))]
     fn execute_only_ancestor_does_not_require_directory_listing_permission() {
         use std::os::unix::fs::PermissionsExt;
         let (base,p)=roots("execute-only");

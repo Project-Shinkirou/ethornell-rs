@@ -1,17 +1,21 @@
-use byteorder::{LittleEndian, ReadBytesExt};
-use encoding_rs::SHIFT_JIS;
+use byteorder::{ByteOrder, LittleEndian, ReadBytesExt};
+use encoding_rs::{Encoding, SHIFT_JIS};
 use ethornell_core::{EthornellError, GameRoot, Result};
 use serde::Serialize;
 use std::collections::HashMap;
 use std::fs;
-use std::io::{Read, Seek, SeekFrom, Write};
+use std::io::{BufReader, Read, Seek, SeekFrom, Write};
 use std::path::{Component, Path, PathBuf};
 use std::sync::{Arc, Mutex, RwLock};
+
+mod localized;
+pub use localized::ArchiveLanguage;
 
 pub const MAGIC_PACK_FILE: &[u8] = b"PackFile";
 pub const MAGIC_PACK_FILE_FULL: &[u8] = b"PackFile    ";
 pub const MAGIC_BURIKO_ARC20: &[u8] = b"BURIKO ARC20";
 pub const MAGIC_COMPRESSED_BG: &[u8] = b"CompressedBG___";
+pub const MAGIC_COMPRESSED_BG_MT: &[u8] = b"CompressedBG_MT\0";
 pub const MAGIC_DSC_FORMAT: &[u8] = b"DSC FORMAT 1.00";
 pub const MAGIC_COMPILED_SCRIPT: &[u8] = b"BurikoCompiledScriptVer1.00";
 
@@ -228,6 +232,89 @@ struct RuntimeSearch {
 #[derive(Debug, Clone)]
 pub struct ResourceManager {
     inner: Arc<ResourceManagerInner>,
+    view: Option<Arc<localized::ArchiveView>>,
+}
+
+/// Seekable, bounded reader backed directly by an authorized archive descriptor
+/// held inside [`ResourceManager`]. Avoids copying large uncompressed media
+/// entries (such as MP4 videos) into heap RAM while preserving descriptor policy.
+#[derive(Debug, Clone)]
+pub struct ResourceSliceReader {
+    inner: Arc<ResourceManagerInner>,
+    archive_index: usize,
+    offset: u64,
+    len: u64,
+    pos: u64,
+}
+
+impl ResourceSliceReader {
+    pub fn len(&self) -> u64 {
+        self.len
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.len == 0
+    }
+
+    pub fn clone_at_start(&self) -> Self {
+        Self {
+            inner: Arc::clone(&self.inner),
+            archive_index: self.archive_index,
+            offset: self.offset,
+            len: self.len,
+            pos: 0,
+        }
+    }
+
+    pub fn read_all(&self) -> std::io::Result<Vec<u8>> {
+        let size = usize::try_from(self.len)
+            .map_err(|_| std::io::Error::new(std::io::ErrorKind::InvalidData, "slice too large"))?;
+        let mut reader = self.clone_at_start();
+        let mut out = vec![0u8; size];
+        reader.read_exact(&mut out)?;
+        Ok(out)
+    }
+}
+
+impl Read for ResourceSliceReader {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        if self.pos >= self.len || buf.is_empty() {
+            return Ok(0);
+        }
+        let remaining = (self.len - self.pos) as usize;
+        let to_read = buf.len().min(remaining);
+        let file = self.inner.archive_files.get(self.archive_index).ok_or_else(|| {
+            std::io::Error::new(std::io::ErrorKind::Other, "archive handle out of range")
+        })?;
+        let mut guard = file.lock().map_err(|_| {
+            std::io::Error::new(std::io::ErrorKind::Other, "archive handle poisoned")
+        })?;
+        guard.seek(SeekFrom::Start(self.offset + self.pos))?;
+        let n = guard.read(&mut buf[..to_read])?;
+        self.pos += n as u64;
+        Ok(n)
+    }
+}
+
+impl Seek for ResourceSliceReader {
+    fn seek(&mut self, style: SeekFrom) -> std::io::Result<u64> {
+        let next = match style {
+            SeekFrom::Start(offset) => i128::from(offset),
+            SeekFrom::End(delta) => i128::from(self.len) + i128::from(delta),
+            SeekFrom::Current(delta) => i128::from(self.pos) + i128::from(delta),
+        };
+        if next < 0 {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "invalid seek to a negative position",
+            ));
+        }
+        let next = u64::try_from(next).map_err(|_| {
+            std::io::Error::new(std::io::ErrorKind::InvalidInput, "seek position overflow")
+        })?;
+        self.pos = next;
+        Ok(self.pos)
+    }
 }
 
 impl ResourceManager {
@@ -245,11 +332,20 @@ impl ResourceManager {
         files: Vec<(PathBuf, fs::File)>,
         limits: ResourceBudget,
     ) -> Result<Self> {
+        Self::from_authorized_files_with_encoding(root, files, limits, SHIFT_JIS)
+    }
+
+    pub fn from_authorized_files_with_encoding(
+        root: PathBuf,
+        files: Vec<(PathBuf, fs::File)>,
+        limits: ResourceBudget,
+        encoding: &'static Encoding,
+    ) -> Result<Self> {
         let sources = files
             .into_iter()
             .map(|(path, file)| (path, Box::new(file) as Box<dyn ArchiveSource>))
             .collect();
-        Self::from_authorized_sources_with_limits(root, sources, limits)
+        Self::from_authorized_sources_with_encoding(root, sources, limits, encoding)
     }
 
     /// Like `from_authorized_files_with_limits`, for archives that are not
@@ -258,6 +354,15 @@ impl ResourceManager {
         root: PathBuf,
         files: Vec<(PathBuf, Box<dyn ArchiveSource>)>,
         limits: ResourceBudget,
+    ) -> Result<Self> {
+        Self::from_authorized_sources_with_encoding(root, files, limits, SHIFT_JIS)
+    }
+
+    pub fn from_authorized_sources_with_encoding(
+        root: PathBuf,
+        files: Vec<(PathBuf, Box<dyn ArchiveSource>)>,
+        limits: ResourceBudget,
+        encoding: &'static Encoding,
     ) -> Result<Self> {
         check_limit(
             files.len() as u64,
@@ -278,13 +383,14 @@ impl ResourceManager {
             if format == ArchiveFormat::Unknown {
                 continue;
             }
-            let index = read_index_from_file(&path, file.as_mut(), format, &limits, &mut usage)?;
+            let index = read_index_from_file(&path, file.as_mut(), format, &limits, &mut usage, encoding)?;
             archives.push(index);
             archive_files.push(Mutex::new(file));
         }
         let set = GameArchiveSet { root, archives };
         let (by_name, archive_by_name, archive_by_path) = build_resource_lookup(&set);
         Ok(Self {
+            view: None,
             inner: Arc::new(ResourceManagerInner {
                 limits,
                 set,
@@ -302,6 +408,14 @@ impl ResourceManager {
     }
 
     pub fn open_game_with_limits(root: impl AsRef<Path>, limits: ResourceBudget) -> Result<Self> {
+        Self::open_game_with_encoding(root, limits, SHIFT_JIS)
+    }
+
+    pub fn open_game_with_encoding(
+        root: impl AsRef<Path>,
+        limits: ResourceBudget,
+        encoding: &'static Encoding,
+    ) -> Result<Self> {
         let game = GameRoot::new(root.as_ref().to_path_buf())?;
         let mut files = Vec::new();
         for path in archive_paths(&game)? {
@@ -313,7 +427,7 @@ impl ResourceManager {
             let file = fs::File::open(&path)?;
             files.push((path, file));
         }
-        Self::from_authorized_files_with_limits(game.path().to_path_buf(), files, limits)
+        Self::from_authorized_files_with_encoding(game.path().to_path_buf(), files, limits, encoding)
     }
 
     pub fn limits(&self) -> ResourceBudget {
@@ -334,13 +448,22 @@ impl ResourceManager {
     }
 
     pub fn list(&self) -> Vec<ResourceEntry> {
-        let mut entries = Vec::new();
-        for archive in &self.inner.set.archives {
-            for entry in &archive.entries {
-                entries.push(resource_entry_from_archive(archive, entry));
-            }
-        }
-        entries
+        self.entries_matching(|_| true).collect()
+    }
+
+    pub fn entries_matching<'a>(
+        &'a self,
+        matches: impl Fn(&str) -> bool + 'a,
+    ) -> impl Iterator<Item = ResourceEntry> + 'a {
+        self.inner.set.archives.iter().enumerate()
+            .flat_map(|(archive_index, archive)| {
+                archive.entries.iter().enumerate()
+                    .map(move |(entry_index, entry)| (archive_index, archive, entry_index, entry))
+            })
+            .filter_map(move |(archive_index, archive, entry_index, entry)| {
+                (matches(&entry.name) && self.entry_visible(archive_index, entry_index))
+                    .then(|| resource_entry_from_archive(archive, entry))
+            })
     }
 
     pub fn find(&self, name: &str) -> Option<ResourceEntry> {
@@ -362,7 +485,7 @@ impl ResourceManager {
         let mut out = Vec::new();
         for (_, matches) in matching_keys {
             for &(archive, entry) in matches {
-                if let Some(entry) = self.entry_at(archive, entry) {
+                if self.entry_visible(archive, entry) && let Some(entry) = self.entry_at(archive, entry) {
                     out.push(entry);
                 }
             }
@@ -375,10 +498,20 @@ impl ResourceManager {
             .and_then(|(archive, entry)| self.entry_at(archive, entry))
     }
 
+    /// An exact already-indexed archive, without reopening a filesystem path
+    /// or confusing archives with equal basenames in different directories.
+    pub fn find_in_archive_path(&self, archive_path: &Path, entry_name: &str) -> Option<ResourceEntry> {
+        let archive = self.archive_index_for_path(archive_path).ok()?;
+        if entry_name.is_empty() { return self.entry_at(archive, 0); }
+        let key = normalize_resource_name(entry_name);
+        let (_, entry) = self.inner.by_name.get(&key)?.iter()
+            .find(|&&(candidate, _)| candidate == archive)?;
+        self.entry_at(archive, *entry)
+    }
+
     pub fn first_in_archive(&self, archive_name: &str) -> Option<ResourceEntry> {
         let first = |archive: &str| {
-            let archive_index = *self.inner.archive_by_name.get(&archive_name_key(archive))?;
-            self.entry_at(archive_index, 0)
+            self.in_archive_family(archive, |index| self.entry_at(index, 0))
         };
         match self.composite_members(archive_name) {
             Some(members) => members.iter().find_map(|member| first(member)),
@@ -567,6 +700,96 @@ impl ResourceManager {
         self.read_locator_decoded_into(archive_index, entry_index, out)
     }
 
+    /// Decode at most `max_prefix_bytes` from `entry` and return `(prefix, total_decoded_len)`
+    /// so callers can inspect image headers (e.g. 16-byte Raw BGI headers inside DSC)
+    /// without reading or decompressing multi-megabyte UI atlases upfront.
+    pub fn read_by_entry_decoded_prefix(
+        &self,
+        entry: &ResourceEntry,
+        max_prefix_bytes: usize,
+    ) -> Result<(Vec<u8>, usize)> {
+        let archive_index = self.archive_index_for_path(&entry.archive_path)?;
+        let key = normalize_resource_name(&entry.entry_name);
+        let candidates = self.inner.by_name.get(&key).ok_or_else(|| {
+            EthornellError::Parse(format!(
+                "resource entry not found: {}:{}",
+                entry.archive_path.display(),
+                entry.entry_name
+            ))
+        })?;
+        let entry_index = candidates
+            .iter()
+            .filter(|&&(candidate_archive, _)| candidate_archive == archive_index)
+            .find_map(|&(_, candidate_entry)| {
+                let candidate = self.inner.set.archives[archive_index]
+                    .entries
+                    .get(candidate_entry)?;
+                (candidate.name == entry.entry_name && candidate.packed_size == entry.packed_size)
+                    .then_some(candidate_entry)
+            })
+            .ok_or_else(|| {
+                EthornellError::Parse(format!(
+                    "resource entry not found: {}:{}",
+                    entry.archive_path.display(),
+                    entry.entry_name
+                ))
+            })?;
+        let archive = self.inner.set.archives.get(archive_index).ok_or_else(|| {
+            EthornellError::Parse(format!("archive index out of range: {archive_index}"))
+        })?;
+        let raw_entry = archive.entries.get(entry_index).ok_or_else(|| {
+            EthornellError::Parse(format!(
+                "resource entry index out of range: {archive_index}:{entry_index}"
+            ))
+        })?;
+        let packed_len = checked_buffer_size(
+            raw_entry.packed_size,
+            self.inner.limits.max_packed_bytes,
+            "packed bytes",
+        )?;
+        let file = self.inner.archive_files.get(archive_index).ok_or_else(|| {
+            EthornellError::Parse(format!(
+                "archive handle index out of range: {archive_index}"
+            ))
+        })?;
+        let mut file = file.lock().map_err(|_| {
+            EthornellError::Other(format!(
+                "archive handle poisoned: {}",
+                archive.path.display()
+            ))
+        })?;
+        let end = raw_entry
+            .offset
+            .checked_add(raw_entry.packed_size)
+            .ok_or_else(|| EthornellError::Parse("entry range overflows".into()))?;
+        if end > file.byte_len()? {
+            return Err(EthornellError::Parse(
+                "entry extends past archive end".into(),
+            ));
+        }
+        let read_window = packed_len.min(0x220usize.saturating_add(max_prefix_bytes.saturating_mul(8).max(1024)));
+        let mut buf = vec![0u8; read_window];
+        file.seek(SeekFrom::Start(raw_entry.offset))?;
+        file.read_exact(&mut buf)?;
+        if buf.starts_with(MAGIC_DSC_FORMAT) {
+            dsc_decode_prefix_with_limits(
+                &buf,
+                raw_entry.packed_size,
+                max_prefix_bytes,
+                self.inner.limits,
+            )
+        } else if buf.starts_with(b"BSE 1.") {
+            Err(EthornellError::UnsupportedFormat(format!(
+                "BSE wrapped entry is not decoded yet: {}",
+                raw_entry.name
+            )))
+        } else {
+            let total = check_decoded_size(&buf, raw_entry.packed_size, &self.inner.limits)?;
+            buf.truncate(max_prefix_bytes.min(buf.len()));
+            Ok((buf, total))
+        }
+    }
+
     /// Read an ordinary decoded entry directly into caller-owned storage.
     ///
     /// This is used by the Vita movie path, whose reusable MPEG buffer lives
@@ -605,6 +828,111 @@ impl ResourceManager {
             })?;
         self.read_locator_decoded_to_slice(archive_index, entry_index, out)
     }
+    /// Open a streaming, seekable slice over an uncompressed archive entry
+    /// without loading the entire payload into heap memory. Returns `Ok(None)`
+    /// for wrapped/compressed entries (`DSC`, `BSE`) so callers can fall back
+    /// to `read_by_entry_decoded`.
+    pub fn open_raw_slice_by_entry(
+        &self,
+        entry: &ResourceEntry,
+    ) -> Result<Option<ResourceSliceReader>> {
+        let archive_index = self.archive_index_for_path(&entry.archive_path)?;
+        let key = normalize_resource_name(&entry.entry_name);
+        let candidates = self.inner.by_name.get(&key).ok_or_else(|| {
+            EthornellError::Parse(format!(
+                "resource entry not found: {}:{}",
+                entry.archive_path.display(),
+                entry.entry_name
+            ))
+        })?;
+        let entry_index = candidates
+            .iter()
+            .filter(|&&(candidate_archive, _)| candidate_archive == archive_index)
+            .find_map(|&(_, candidate_entry)| {
+                let candidate = self.inner.set.archives[archive_index]
+                    .entries
+                    .get(candidate_entry)?;
+                (candidate.name == entry.entry_name && candidate.packed_size == entry.packed_size)
+                    .then_some(candidate_entry)
+            })
+            .or_else(|| {
+                candidates
+                    .iter()
+                    .filter(|&&(candidate_archive, _)| candidate_archive == archive_index)
+                    .find_map(|&(_, candidate_entry)| {
+                        let candidate = self.inner.set.archives[archive_index]
+                            .entries
+                            .get(candidate_entry)?;
+                        (candidate.packed_size == entry.packed_size).then_some(candidate_entry)
+                    })
+            })
+            .ok_or_else(|| {
+                EthornellError::Parse(format!(
+                    "resource entry not found: {}:{}",
+                    entry.archive_path.display(),
+                    entry.entry_name
+                ))
+            })?;
+
+        let archive = self.inner.set.archives.get(archive_index).ok_or_else(|| {
+            EthornellError::Parse(format!("archive index out of range: {archive_index}"))
+        })?;
+        let actual = archive.entries.get(entry_index).ok_or_else(|| {
+            EthornellError::Parse(format!(
+                "resource entry index out of range: {archive_index}:{entry_index}"
+            ))
+        })?;
+        checked_buffer_size(
+            actual.packed_size,
+            self.inner.limits.max_packed_bytes,
+            "packed bytes",
+        )?;
+        if let Some(unpacked) = actual.unpacked_size {
+            checked_buffer_size(
+                unpacked,
+                self.inner.limits.max_decoded_bytes,
+                "declared decoded bytes",
+            )?;
+        }
+        let end = actual
+            .offset
+            .checked_add(actual.packed_size)
+            .ok_or_else(|| EthornellError::Parse("entry range overflows".into()))?;
+        let file = self.inner.archive_files.get(archive_index).ok_or_else(|| {
+            EthornellError::Parse(format!("archive handle index out of range: {archive_index}"))
+        })?;
+        let mut header = [0u8; 0x20];
+        let header_len = (actual.packed_size as usize).min(header.len());
+        {
+            let mut guard = file.lock().map_err(|_| {
+                EthornellError::Other(format!(
+                    "archive handle poisoned: {}",
+                    archive.path.display()
+                ))
+            })?;
+            if end > guard.byte_len()? {
+                return Err(EthornellError::Parse(
+                    "entry extends past archive end".into(),
+                ));
+            }
+            guard.seek(SeekFrom::Start(actual.offset))?;
+            guard.read_exact(&mut header[..header_len])?;
+        }
+        if header[..header_len].starts_with(MAGIC_DSC_FORMAT)
+            || header[..header_len].starts_with(b"BSE 1.")
+        {
+            return Ok(None);
+        }
+        check_decoded_size(&header[..header_len], actual.packed_size, &self.inner.limits)?;
+        Ok(Some(ResourceSliceReader {
+            inner: Arc::clone(&self.inner),
+            archive_index,
+            offset: actual.offset,
+            len: actual.packed_size,
+            pos: 0,
+        }))
+    }
+
     /// Size of the same decoded payload returned by read_by_entry_decoded.
     /// Read at most a stack header from the retained authorized archive FD;
     /// never reopen a checked path or allocate/decompress the whole resource.
@@ -641,7 +969,7 @@ impl ResourceManager {
     fn find_locator(&self, name: &str) -> Option<(usize, usize)> {
         let key = normalize_resource_name(name);
         if let Some(matches) = self.inner.by_name.get(&key) {
-            return matches.first().copied();
+            if let Some(locator) = self.preferred_locator(matches) { return Some(locator); }
         }
 
         // Compatibility fallback for the historical fuzzy lookup. Scan the
@@ -650,9 +978,9 @@ impl ResourceManager {
         self.inner
             .by_name
             .iter()
-            .filter(|(candidate, _)| candidate.ends_with(&key) || candidate.contains(&key))
+            .filter(|(candidate, locators)| (candidate.ends_with(&key) || candidate.contains(&key)) && self.preferred_locator(locators).is_some())
             .min_by(|(left, _), (right, _)| left.cmp(right))
-            .and_then(|(_, matches)| matches.first().copied())
+            .and_then(|(_, matches)| self.preferred_locator(matches))
     }
 
     fn find_locator_in_archive(
@@ -663,11 +991,9 @@ impl ResourceManager {
         let entry_key = normalize_resource_name(entry_name);
         let locators = self.inner.by_name.get(&entry_key)?;
         let find = |archive: &str| {
-            let archive_index = *self.inner.archive_by_name.get(&archive_name_key(archive))?;
-            locators
-                .iter()
-                .copied()
-                .find(|&(candidate_archive, _)| candidate_archive == archive_index)
+            self.in_archive_family(archive, |archive_index| {
+                locators.iter().copied().find(|&(candidate_archive, _)| candidate_archive == archive_index)
+            })
         };
         match self.composite_members(archive_name) {
             Some(members) => members.iter().find_map(|member| find(member)),
@@ -886,7 +1212,7 @@ pub fn detect_magic(buf: &[u8]) -> MagicKind {
         MagicKind::BurikoArc20
     } else if buf.starts_with(MAGIC_PACK_FILE) {
         MagicKind::PackFile
-    } else if buf.starts_with(MAGIC_COMPRESSED_BG) {
+    } else if buf.starts_with(MAGIC_COMPRESSED_BG) || buf.starts_with(MAGIC_COMPRESSED_BG_MT) {
         MagicKind::CompressedBg
     } else if buf.starts_with(MAGIC_DSC_FORMAT) {
         MagicKind::DscFormat
@@ -943,7 +1269,7 @@ pub fn read_archive_index_with_limits(path: &Path, limits: ResourceBudget) -> Re
     let mut magic = [0u8; 12];
     file.read_exact(&mut magic)?;
     let format = detect_archive_format_from_bytes(&magic);
-    read_index_from_file(path, &mut file, format, &limits, &mut IndexUsage::default())
+    read_index_from_file(path, &mut file, format, &limits, &mut IndexUsage::default(), SHIFT_JIS)
 }
 
 fn read_index_from_file<R: ArchiveSource + ?Sized>(
@@ -952,6 +1278,7 @@ fn read_index_from_file<R: ArchiveSource + ?Sized>(
     format: ArchiveFormat,
     limits: &ResourceBudget,
     usage: &mut IndexUsage,
+    encoding: &'static Encoding,
 ) -> Result<ArchiveIndex> {
     let (record_size, name_size) = match format {
         ArchiveFormat::PackFile => (0x20u64, 0x10usize),
@@ -1014,12 +1341,17 @@ fn read_index_from_file<R: ArchiveSource + ?Sized>(
     entries
         .try_reserve_exact(count as usize)
         .map_err(|err| EthornellError::Parse(format!("archive index allocation failed: {err}")))?;
+    // Read the index in chunks. On consoles and hosted/network archives,
+    // reading each field separately can mean four I/O calls per entry.
+    let buf_cap = (disk_bytes as usize).clamp(4096, 128 * 1024);
+    let mut records = BufReader::with_capacity(buf_cap, file.take(disk_bytes));
+    let mut storage = [0u8; 0x80];
+    let record = &mut storage[..record_size as usize];
     for _ in 0..count {
-        let name = read_name(file, name_size)?;
-        let relative_offset = file.read_u32::<LittleEndian>()?;
-        let size = file.read_u32::<LittleEndian>()?;
-        let mut tail = [0u8; 24];
-        file.read_exact(&mut tail[..record_size as usize - name_size - 8])?;
+        records.read_exact(record)?;
+        let name = decode_entry_name(&record[..name_size], encoding);
+        let relative_offset = LittleEndian::read_u32(&record[name_size..name_size + 4]);
+        let size = LittleEndian::read_u32(&record[name_size + 4..name_size + 8]);
         entries.push(ArchiveEntry {
             name,
             offset: base_offset
@@ -1042,12 +1374,14 @@ fn read_index_from_file<R: ArchiveSource + ?Sized>(
     })
 }
 
-fn read_name<R: ArchiveSource + ?Sized>(file: &mut R, len: usize) -> Result<String> {
-    let mut bytes = vec![0u8; len];
-    file.read_exact(&mut bytes)?;
+fn decode_entry_name(bytes: &[u8], encoding: &'static Encoding) -> String {
     let end = bytes.iter().position(|&b| b == 0).unwrap_or(bytes.len());
-    let (decoded, _, _) = SHIFT_JIS.decode(&bytes[..end]);
-    Ok(decoded.trim_end_matches('\0').to_string())
+    let slice = &bytes[..end];
+    if slice.is_ascii() {
+        return String::from_utf8(slice.to_vec()).expect("ASCII is valid UTF-8");
+    }
+    let (decoded, _) = encoding.decode_without_bom_handling(slice);
+    decoded.trim_end_matches('\0').to_string()
 }
 
 fn validate_entry_count(count: u32) -> Result<()> {
@@ -1545,53 +1879,251 @@ pub fn dsc_decode_with_limits(data: &[u8], limits: ResourceBudget) -> Result<Vec
     }
     codes.sort();
     let nodes = create_dsc_tree(&codes)?;
+    let mut lut = [DSC_LUT_INVALID; DSC_LUT_SIZE];
+    fill_dsc_lut(&nodes, 0, 0, 0, &mut lut);
     let mut reader = BitReader::new(&data[0x220..]);
     let mut output = zeroed_buffer(output_size)?;
+    let out_len = output.len();
     let mut dst = 0usize;
 
     for _ in 0..dec_count {
-        let mut node_index = 0usize;
-        loop {
-            let bit = reader.next_bit()?;
-            let node = nodes
-                .get(node_index)
-                .ok_or_else(|| EthornellError::Parse("DSC huffman node out of range".into()))?;
-            node_index = if bit { node.right } else { node.left };
-            let node = nodes
-                .get(node_index)
-                .ok_or_else(|| EthornellError::Parse("DSC huffman child out of range".into()))?;
-            if !node.is_parent {
-                let code = node
-                    .code
-                    .ok_or_else(|| EthornellError::Parse("DSC missing leaf code".into()))?;
-                if (code >> 8) == 1 {
-                    let offset = reader.next_bits(12)? as usize + 2;
-                    let count = (code as usize & 0xff) + 2;
-                    if offset > dst {
-                        return Err(EthornellError::Parse(
-                            "DSC back-reference before output start".into(),
-                        ));
-                    }
-                    for _ in 0..count {
-                        if dst >= output.len() {
-                            break;
-                        }
-                        let value = output[dst - offset];
-                        output[dst] = value;
-                        dst += 1;
-                    }
-                } else if dst < output.len() {
-                    output[dst] = code as u8;
+        reader.refill();
+        let entry = lut[(reader.bits >> (64 - DSC_LUT_BITS)) as usize];
+        let code = if entry != DSC_LUT_INVALID && (entry & 0x8000_0000) == 0 {
+            let depth = entry & 0xff;
+            if depth <= reader.nbits {
+                reader.bits <<= depth;
+                reader.nbits -= depth;
+                (entry >> 8) as u16
+            } else {
+                return Err(EthornellError::Parse("DSC bitstream exhausted".into()));
+            }
+        } else if entry != DSC_LUT_INVALID {
+            if reader.nbits < DSC_LUT_BITS {
+                return Err(EthornellError::Parse("DSC bitstream exhausted".into()));
+            }
+            reader.bits <<= DSC_LUT_BITS;
+            reader.nbits -= DSC_LUT_BITS;
+            let mut node_index = (entry & 0x7fff_ffff) as usize;
+            loop {
+                let bit = reader.next_bit()?;
+                let node = nodes.get(node_index).ok_or_else(|| {
+                    EthornellError::Parse("DSC huffman node out of range".into())
+                })?;
+                node_index = if bit { node.right } else { node.left };
+                let node = nodes.get(node_index).ok_or_else(|| {
+                    EthornellError::Parse("DSC huffman child out of range".into())
+                })?;
+                if !node.is_parent {
+                    break node
+                        .code
+                        .ok_or_else(|| EthornellError::Parse("DSC missing leaf code".into()))?;
+                }
+            }
+        } else {
+            let mut node_index = 0usize;
+            loop {
+                let bit = reader.next_bit()?;
+                let node = nodes.get(node_index).ok_or_else(|| {
+                    EthornellError::Parse("DSC huffman node out of range".into())
+                })?;
+                node_index = if bit { node.right } else { node.left };
+                let node = nodes.get(node_index).ok_or_else(|| {
+                    EthornellError::Parse("DSC huffman child out of range".into())
+                })?;
+                if !node.is_parent {
+                    break node
+                        .code
+                        .ok_or_else(|| EthornellError::Parse("DSC missing leaf code".into()))?;
+                }
+            }
+        };
+
+        if (code >> 8) == 1 {
+            let offset = reader.next_bits(12)? as usize + 2;
+            let count = (code as usize & 0xff) + 2;
+            if offset > dst {
+                return Err(EthornellError::Parse(
+                    "DSC back-reference before output start".into(),
+                ));
+            }
+            let copy_len = count.min(out_len - dst);
+            if offset == 1 {
+                let value = output[dst - 1];
+                output[dst..dst + copy_len].fill(value);
+                dst += copy_len;
+            } else if offset >= copy_len {
+                let src = dst - offset;
+                output.copy_within(src..src + copy_len, dst);
+                dst += copy_len;
+            } else {
+                for _ in 0..copy_len {
+                    output[dst] = output[dst - offset];
                     dst += 1;
                 }
-                break;
             }
+        } else if dst < out_len {
+            output[dst] = code as u8;
+            dst += 1;
         }
-        if dst >= output.len() {
+        if dst >= out_len {
             break;
         }
     }
     Ok(output)
+}
+
+fn dsc_decode_prefix_with_limits(
+    data: &[u8],
+    full_packed_size: u64,
+    max_prefix_bytes: usize,
+    limits: ResourceBudget,
+) -> Result<(Vec<u8>, usize)> {
+    checked_buffer_size(full_packed_size, limits.max_packed_bytes, "packed bytes")?;
+    if data.len() < 0x220 || !data.starts_with(MAGIC_DSC_FORMAT) {
+        return Err(EthornellError::UnsupportedFormat(
+            "missing DSC FORMAT 1.00 header".into(),
+        ));
+    }
+    let mut key = u32::from_le_bytes([data[0x10], data[0x11], data[0x12], data[0x13]]);
+    let magic = (u16::from_le_bytes([data[0], data[1]]) as u32) << 16;
+    let total_output_size = check_decoded_size(data, full_packed_size, &limits)?;
+    let dec_count = u32::from_le_bytes([data[0x18], data[0x19], data[0x1a], data[0x1b]]) as usize;
+    let target_len = max_prefix_bytes.min(total_output_size);
+    if target_len == 0 {
+        return Ok((Vec::new(), total_output_size));
+    }
+    let mut codes = Vec::with_capacity(256);
+    for i in 0..512usize {
+        let depth = data[0x20 + i].wrapping_sub(update_key(&mut key, magic));
+        if depth > 0 {
+            codes.push(DscCode {
+                depth,
+                code: i as u16,
+            });
+        }
+    }
+    codes.sort();
+    let nodes = create_dsc_tree(&codes)?;
+    let mut lut = [DSC_LUT_INVALID; DSC_LUT_SIZE];
+    fill_dsc_lut(&nodes, 0, 0, 0, &mut lut);
+    let mut reader = BitReader::new(&data[0x220..]);
+    let mut output = vec![0u8; target_len];
+    let mut dst = 0usize;
+
+    for _ in 0..dec_count {
+        reader.refill();
+        let entry = lut[(reader.bits >> (64 - DSC_LUT_BITS)) as usize];
+        let code = if entry != DSC_LUT_INVALID && (entry & 0x8000_0000) == 0 {
+            let depth = entry & 0xff;
+            if depth <= reader.nbits {
+                reader.bits <<= depth;
+                reader.nbits -= depth;
+                (entry >> 8) as u16
+            } else {
+                return Err(EthornellError::Parse("DSC prefix bitstream exhausted".into()));
+            }
+        } else if entry != DSC_LUT_INVALID {
+            if reader.nbits < DSC_LUT_BITS {
+                return Err(EthornellError::Parse("DSC prefix bitstream exhausted".into()));
+            }
+            reader.bits <<= DSC_LUT_BITS;
+            reader.nbits -= DSC_LUT_BITS;
+            let mut node_index = (entry & 0x7fff_ffff) as usize;
+            loop {
+                let bit = reader.next_bit()?;
+                let node = nodes.get(node_index).ok_or_else(|| {
+                    EthornellError::Parse("DSC huffman node out of range".into())
+                })?;
+                node_index = if bit { node.right } else { node.left };
+                let node = nodes.get(node_index).ok_or_else(|| {
+                    EthornellError::Parse("DSC huffman child out of range".into())
+                })?;
+                if !node.is_parent {
+                    break node
+                        .code
+                        .ok_or_else(|| EthornellError::Parse("DSC missing leaf code".into()))?;
+                }
+            }
+        } else {
+            let mut node_index = 0usize;
+            loop {
+                let bit = reader.next_bit()?;
+                let node = nodes.get(node_index).ok_or_else(|| {
+                    EthornellError::Parse("DSC huffman node out of range".into())
+                })?;
+                node_index = if bit { node.right } else { node.left };
+                let node = nodes.get(node_index).ok_or_else(|| {
+                    EthornellError::Parse("DSC huffman child out of range".into())
+                })?;
+                if !node.is_parent {
+                    break node
+                        .code
+                        .ok_or_else(|| EthornellError::Parse("DSC missing leaf code".into()))?;
+                }
+            }
+        };
+
+        if (code >> 8) == 1 {
+            let offset = reader.next_bits(12)? as usize + 2;
+            let count = (code as usize & 0xff) + 2;
+            if offset > dst {
+                return Err(EthornellError::Parse(
+                    "DSC back-reference before output start".into(),
+                ));
+            }
+            let copy_len = count.min(target_len - dst);
+            for _ in 0..copy_len {
+                output[dst] = output[dst - offset];
+                dst += 1;
+            }
+        } else if dst < target_len {
+            output[dst] = code as u8;
+            dst += 1;
+        }
+        if dst >= target_len {
+            break;
+        }
+    }
+    if dst < target_len {
+        return Err(EthornellError::Parse("DSC prefix truncated".into()));
+    }
+    Ok((output, total_output_size))
+}
+
+const DSC_LUT_BITS: u32 = 10;
+const DSC_LUT_SIZE: usize = 1 << DSC_LUT_BITS;
+const DSC_LUT_INVALID: u32 = u32::MAX;
+
+fn fill_dsc_lut(
+    nodes: &[DscNode],
+    node_idx: usize,
+    prefix: usize,
+    depth: u32,
+    lut: &mut [u32; DSC_LUT_SIZE],
+) {
+    let Some(node) = nodes.get(node_idx) else {
+        return;
+    };
+    if !node.is_parent {
+        if depth == 0 {
+            return;
+        }
+        if let Some(code) = node.code {
+            let entry = ((code as u32) << 8) | depth;
+            let shift = DSC_LUT_BITS - depth;
+            let base = prefix << shift;
+            let count = 1usize << shift;
+            lut[base..base + count].fill(entry);
+        }
+        return;
+    }
+    if depth == DSC_LUT_BITS {
+        lut[prefix] = 0x8000_0000 | (node_idx as u32);
+        return;
+    }
+    fill_dsc_lut(nodes, node.left, prefix << 1, depth + 1, lut);
+    fill_dsc_lut(nodes, node.right, (prefix << 1) | 1, depth + 1, lut);
 }
 
 fn create_dsc_tree(codes: &[DscCode]) -> Result<Vec<DscNode>> {
@@ -1687,8 +2219,8 @@ fn update_key(key: &mut u32, magic: u32) -> u8 {
 struct BitReader<'a> {
     data: &'a [u8],
     pos: usize,
-    bits: u32,
-    nbits: u8,
+    bits: u64,
+    nbits: u32,
 }
 
 impl<'a> BitReader<'a> {
@@ -1701,27 +2233,53 @@ impl<'a> BitReader<'a> {
         }
     }
 
+    #[inline(always)]
+    fn refill(&mut self) {
+        if self.nbits <= 32 && self.pos + 4 <= self.data.len() {
+            let chunk = u32::from_be_bytes([
+                self.data[self.pos],
+                self.data[self.pos + 1],
+                self.data[self.pos + 2],
+                self.data[self.pos + 3],
+            ]);
+            self.bits |= u64::from(chunk) << (32 - self.nbits);
+            self.pos += 4;
+            self.nbits += 32;
+            return;
+        }
+        while self.nbits <= 56 && self.pos < self.data.len() {
+            let byte = self.data[self.pos];
+            self.bits |= u64::from(byte) << (56 - self.nbits);
+            self.pos += 1;
+            self.nbits += 8;
+        }
+    }
+
+    #[inline(always)]
     fn next_bit(&mut self) -> Result<bool> {
         if self.nbits == 0 {
-            let byte = self
-                .data
-                .get(self.pos)
-                .ok_or_else(|| EthornellError::Parse("DSC bitstream exhausted".into()))?;
-            self.bits = *byte as u32;
-            self.pos += 1;
-            self.nbits = 8;
+            self.refill();
+            if self.nbits == 0 {
+                return Err(EthornellError::Parse("DSC bitstream exhausted".into()));
+            }
         }
-        let bit = (self.bits & 0x80) != 0;
-        self.bits = (self.bits << 1) & 0xff;
+        let bit = (self.bits >> 63) != 0;
+        self.bits <<= 1;
         self.nbits -= 1;
         Ok(bit)
     }
 
-    fn next_bits(&mut self, count: u8) -> Result<u32> {
-        let mut value = 0u32;
-        for _ in 0..count {
-            value = (value << 1) | u32::from(self.next_bit()?);
+    #[inline(always)]
+    fn next_bits(&mut self, count: u32) -> Result<u32> {
+        if self.nbits < count {
+            self.refill();
+            if self.nbits < count {
+                return Err(EthornellError::Parse("DSC bitstream exhausted".into()));
+            }
         }
+        let value = (self.bits >> (64 - count)) as u32;
+        self.bits <<= count;
+        self.nbits -= count;
         Ok(value)
     }
 }
@@ -1941,6 +2499,7 @@ mod tests {
                 format,
                 &ResourceBudget::default(),
                 &mut usage,
+                SHIFT_JIS,
             )
             .unwrap();
             let mut files = fixture.files();
@@ -2147,6 +2706,7 @@ mod tests {
         };
         let (by_name, archive_by_name, archive_by_path) = build_resource_lookup(&set);
         let manager = ResourceManager {
+            view: None,
             inner: Arc::new(ResourceManagerInner {
                 limits: ResourceBudget::default(),
                 set,
@@ -2192,6 +2752,7 @@ mod tests {
         };
         let (by_name, archive_by_name, archive_by_path) = build_resource_lookup(&set);
         ResourceManager {
+            view: None,
             inner: Arc::new(ResourceManagerInner {
                 limits: ResourceBudget::default(),
                 set,
@@ -2202,6 +2763,53 @@ mod tests {
                 search: RwLock::default(),
             }),
         }
+    }
+
+    #[test]
+    fn localized_families_share_one_language_and_preserve_physical_names() {
+        for (en, cn, tc) in [("en", "cn", "tc"), ("eng", "chs", "cht")] {
+            let en_system = format!("system.{en}.arc");
+            let cn_system = format!("system.{cn}.arc");
+            let tc_system = format!("system.{tc}.arc");
+            let en_program = format!("Archive/sysprg.{en}.arc");
+            let cn_program = format!("Archive/sysprg.{cn}.arc");
+            let base = manager_over(&[
+                ("system.arc", &["shared"]),
+                (&cn_system, &["ipl._bp", "cn_only"]),
+                (&tc_system, &["ipl._bp", "tc_only"]),
+                (&en_system, &["ipl._bp"]),
+                ("sysprg.arc", &["title._bp", "common"]),
+                (&cn_program, &["title._bp"]),
+                (&en_program, &["title._bp"]),
+            ]);
+            let selected = base.for_native_bootstrap(None).unwrap();
+            assert_eq!(selected.archive_language(), Some(ArchiveLanguage::English));
+            assert_eq!(selected.find_in_archive("system.arc", "ipl._bp").unwrap().archive_path,
+                PathBuf::from(format!("game/{en_system}")));
+            assert_eq!(selected.find_in_archive("sysprg.arc", "title._bp").unwrap().archive_path,
+                PathBuf::from(format!("game/{en_program}")));
+            assert!(selected.find_in_archive("system.arc", "shared").is_some());
+            assert!(selected.find_in_archive("sysprg.arc", "common").is_some());
+            assert!(selected.find_in_archive(&cn_system, "ipl._bp").is_some());
+            assert!(selected.find("cn_only").is_none());
+            assert!(selected.find("tc_only").is_none());
+            assert_eq!(selected.find_all("title._bp").len(), 1);
+            assert_eq!(base.archive_language(), None);
+            assert!(base.find("cn_only").is_some());
+            let chinese = selected.for_native_bootstrap(Some(ArchiveLanguage::SimplifiedChinese)).unwrap();
+            assert!(chinese.find("cn_only").is_some());
+            assert!(selected.find("cn_only").is_none());
+            assert!(base.for_native_bootstrap(Some(ArchiveLanguage::Korean)).is_err());
+        }
+    }
+
+    #[test]
+    fn localized_selection_keeps_ordinary_bootstrap_and_rejects_missing_entry() {
+        let ordinary = manager_over(&[("system.arc", &["ipl._bp"]),
+            ("system.en.arc", &["ipl._bp"])]);
+        assert_eq!(ordinary.for_native_bootstrap(None).unwrap().archive_language(), None);
+        assert!(manager_over(&[("system.en.arc", &["title._bp"])])
+            .for_native_bootstrap(None).is_err());
     }
 
     #[test]
