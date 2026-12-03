@@ -159,7 +159,12 @@ impl AudioSystem {
     pub fn output_ready(&mut self) -> Result<bool> {
         #[cfg(any(target_os = "android", target_os = "ios"))]
         {
-            self.manager.backend_mut().ready().map_err(EthornellError::Other)
+            self.manager
+                .as_mut()
+                .ok_or_else(|| EthornellError::Other("audio backend is closed".into()))?
+                .backend_mut()
+                .ready()
+                .map_err(EthornellError::Other)
         }
         #[cfg(not(any(target_os = "android", target_os = "ios")))]
         {
