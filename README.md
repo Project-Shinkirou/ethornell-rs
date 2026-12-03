@@ -61,36 +61,18 @@ resources embedded in its Windows executable, in that order.
 
 ## Game configuration
 
-An optional `config.toml` sits beside the game's ARC files. For a translation
-with GBK scenario strings and CP932 system files, use:
+An optional `config.toml` beside the ARC files defines one code page for the
+game's BCS string pools and one for the system programs and archive names.
 
 ```toml
 [game]
 system_nls = "sjis"
-nls = "gbk"
+nls = "utf8"
 ```
 
-- `system_nls` is the default code page for system script strings and archive
-  entry names. It defaults to `sjis` (CP932).
-- `nls` is the code page for the BCS string pool. It inherits `system_nls` when
-  omitted. A game with scripts in different encodings can override it for
-  individual BCS resources under `[game.script_nls]`.
-
-For example, `"side-story" = "sjis"` in that table selects CP932 for the
-archive entry named `side-story`. Use the full resource name as stored in the
-archive, including its extension if present. Names are ASCII case-insensitive.
-
-All settings accept `sjis`, `gbk`, and `utf8`. On Android and iOS, the launcher's
-GBK preference supplies a per-game fallback when `nls` is omitted. A value in
-`config.toml` takes precedence. See [ADR 0009](src/adr/0009-game-text-encodings.md)
-for details.
-
-When an executable cannot identify the native API set, the engine can use
-BP scripts to select one. After a successful VM startup, the engine saves
-the result as `api-profile-<fingerprint>.toml` in the writable user data
-directory. The filename identifies the analyzed BP scripts and the analysis
-revision. The file contains the selected `api-set` ID. See
-[ADR 0010](src/adr/0010-bp-api-set-detection-cache.md) for platform paths.
+Both keys accept `sjis`, `gbk`, and `utf8`. `system_nls` defaults to CP932.
+When `nls` is absent it inherits the system setting. On desktop the
+`--text-encoding` option overrides `ETHORNELL_TEXT_ENCODING` and `nls`.
 
 ## Claims
 <p align="center">

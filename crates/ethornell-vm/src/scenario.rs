@@ -24,13 +24,12 @@ impl Vm {
         base: u32,
         bytes: &[u8],
     ) -> VmResult<()> {
-        let encoding = self.script_encoding(script_name);
-        let Some(program) = self.parse_scenario(bytes, encoding) else {
+        let Some(program) = self.parse_scenario(bytes) else {
             return Ok(());
         };
 
         self.remember_loaded_bcs_range(script_name, base, bytes.len(), &program);
-        let direct_strings = self.shadow_bcs_string_refs(base, bytes, &program.commands, encoding);
+        let direct_strings = self.shadow_bcs_string_refs(base, bytes.as_ref(), &program.commands);
         let (sound_strings, text_strings, visual_strings) =
             self.shadow_bcs_command_refs(base, &program.commands);
         let registered_subs = self.register_bcs_subs(base, &program)?;
@@ -58,8 +57,7 @@ impl Vm {
         script_name: &str,
         body_length: usize,
     ) -> VmResult<()> {
-        let encoding = self.script_encoding(script_name);
-        let Some((base, bytes)) = self.find_loaded_bcs(script_name, body_length, encoding) else {
+        let Some((base, bytes)) = self.find_loaded_bcs(script_name, body_length) else {
             tracing::warn!(
                 script_name,
                 body_length,
@@ -67,7 +65,7 @@ impl Vm {
             );
             return Ok(());
         };
-        let Some(program) = self.parse_scenario(&bytes, encoding) else {
+        let Some(program) = self.parse_scenario(&bytes) else {
             tracing::warn!(
                 script_name,
                 body_length,
@@ -78,7 +76,7 @@ impl Vm {
         };
 
         self.remember_loaded_bcs_range(script_name, base, bytes.len(), &program);
-        let direct_strings = self.shadow_bcs_string_refs(base, &bytes, &program.commands, encoding);
+        let direct_strings = self.shadow_bcs_string_refs(base, bytes.as_ref(), &program.commands);
         let (sound_strings, text_strings, visual_strings) =
             self.shadow_bcs_command_refs(base, &program.commands);
         let registered_subs = self.register_bcs_subs(base, &program)?;
@@ -192,20 +190,8 @@ impl Vm {
         (sound_strings, text_strings, visual_strings)
     }
 
-    fn script_encoding(&self, name: &str) -> &'static encoding_rs::Encoding {
-        let leaf = name.rsplit(['/', '\\']).next().unwrap_or(name);
-        self.script_encodings
-            .get(&leaf.to_ascii_lowercase())
-            .copied()
-            .unwrap_or_else(|| self.scenario_encoding())
-    }
-
-    fn parse_scenario(
-        &self,
-        bytes: &[u8],
-        encoding: &'static encoding_rs::Encoding,
-    ) -> Option<BcsProgram> {
-        parse_bcs_with_encoding(bytes, self.system_encoding(), encoding)
+    fn parse_scenario(&self, bytes: &[u8]) -> Option<BcsProgram> {
+        parse_bcs_with_encoding(bytes, self.system_encoding(), self.scenario_encoding())
     }
 
     fn shadow_bcs_string_refs(
@@ -213,7 +199,6 @@ impl Vm {
         bcs_base: u32,
         bytes: &[u8],
         commands: &[BcsCommand],
-        encoding: &'static encoding_rs::Encoding,
     ) -> usize {
         let mut written = 0usize;
         for command in commands {
@@ -223,7 +208,7 @@ impl Vm {
                     .get(string_ref.offset as usize..)
                     .and_then(|tail| tail.iter().position(|byte| *byte == 0))
                 {
-                    self.remember_guest_string(addr, len + 1, encoding);
+                    self.remember_guest_string(addr, len + 1, self.scenario_encoding());
                 }
                 if !string_ref.text.is_empty() {
                     self.mem_values
@@ -235,12 +220,7 @@ impl Vm {
         written
     }
 
-    fn find_loaded_bcs(
-        &self,
-        script_name: &str,
-        body_length: usize,
-        encoding: &'static encoding_rs::Encoding,
-    ) -> Option<(u32, Vec<u8>)> {
+    fn find_loaded_bcs(&self, script_name: &str, body_length: usize) -> Option<(u32, Vec<u8>)> {
         let mut search_from = 0usize;
         let mut fallback = None;
         let mut matched = None;
@@ -256,7 +236,7 @@ impl Vm {
             let total_len = body_start.checked_add(body_length)?;
             if start.checked_add(total_len)? <= self.memory.len() {
                 let bytes = self.memory[start..start + total_len].to_vec();
-                if let Some(program) = self.parse_scenario(&bytes, encoding) {
+                if let Some(program) = self.parse_scenario(&bytes) {
                     fallback = Some((start as u32, bytes.clone()));
                     if bcs_matches_script_name(&program, script_name) {
                         matched = Some((start as u32, bytes));
