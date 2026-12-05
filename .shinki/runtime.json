@@ -1,0 +1,10 @@
+{
+  "display_name": "ethornell-rs",
+  "android_context": "required",
+  "implementations": [
+    {
+      "plugin_id": "ethornell-rs",
+      "family_id": "ethornell"
+    }
+  ]
+}

@@ -5732,6 +5732,7 @@ dependencies = [
  "ethornell-script",
  "ndk-context",
  "oboe",
+ "serde_json",
  "shinki-emu-abi",
  "shinki-emu-build",
  "tracing",

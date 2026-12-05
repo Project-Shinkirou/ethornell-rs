@@ -1461,15 +1461,31 @@ mod localization_config_tests {
         assert_eq!(config.display.text_encoding, None);
     }
     #[test]
-    fn descriptor_and_schema_satisfy_v3_contract() {
+    fn descriptor_schema_and_runtime_manifest_satisfy_v3_contract() {
         INITIALIZED.store(true, Ordering::Release);
+        let mut api = ptr::null();
+        assert_eq!(unsafe { shinki_emu_query(ABI_VERSION, &mut api) }, OK);
+        let api = unsafe { api.as_ref() }.unwrap();
         let mut descriptor = std::mem::MaybeUninit::<Descriptor>::uninit();
         assert_eq!(
-            unsafe { describe(descriptor.as_mut_ptr(), ptr::null_mut()) },
+            unsafe { api.describe.unwrap()(descriptor.as_mut_ptr(), ptr::null_mut()) },
             OK
         );
         let descriptor = unsafe { descriptor.assume_init() };
         assert_eq!(unsafe { descriptor.validate() }, Ok(()));
+        let runtime: serde_json::Value =
+            serde_json::from_str(include_str!("../../../.shinki/runtime.json")).unwrap();
+        assert_eq!(
+            runtime["display_name"],
+            unsafe { descriptor.display_name.text(128) }.unwrap()
+        );
+        assert_eq!(
+            runtime["implementations"],
+            serde_json::json!([{
+                "plugin_id": unsafe { descriptor.plugin_id.text(128) }.unwrap(),
+                "family_id": unsafe { descriptor.family_id.text(128) }.unwrap(),
+            }])
+        );
         assert!(unsafe { validate_config(&SCHEMA.0, &[]) }.is_ok());
         assert_eq!(
             RenderExtentSupport::default().validate_request(
