@@ -2975,6 +2975,7 @@ impl Vm {
         if (!self.halted || root_ended_normally) && !std::mem::take(&mut self.suppress_async_pump_once) {
             if let Some(report) = self.pump_async_programs(api, trace_events, options) {
                 self.halted = true;
+                self.interpreter_terminated = report.stop_reason == VmStopReason::InterpreterTerminated;
                 self.fatal_async_report = Some(Box::new(report.clone()));
                 return report;
             }
@@ -18556,9 +18557,10 @@ mod tests {
     fn exit_test_program(name: &str, instructions: Vec<BpInstruction>) -> BpProgram {
         BpProgram {
             script_name: Some(name.into()),
-            functions: Vec::new(),
-            strings: Vec::new(),
-            instructions,
+            functions: Default::default(),
+            strings: Default::default(),
+            instructions: instructions.into(),
+            code: Default::default(),
             labels: Default::default(),
             warnings: Vec::new(),
             module_size: 0,
@@ -18612,10 +18614,12 @@ mod tests {
             exit_test_program("child-6a", vec![sys80(0x10, 0x6a), bp_ret(0x12)]),
         );
 
+        let root_pc = vm.pc;
         let report = vm.run_loaded(&mut api, &VmRunOptions::default());
 
         assert_eq!(report.stop_reason, VmStopReason::InterpreterTerminated);
-        assert_eq!(report.steps, 0, "the root must not run after status 6");
+        assert_eq!(report.program, "child-6a");
+        assert_eq!(vm.pc, root_pc, "the root must not run after status 6");
         assert!(vm.halted);
         assert!(vm.game_ended());
     }
@@ -18697,7 +18701,7 @@ mod tests {
         let report = vm.run_loaded(&mut api, &VmRunOptions::default());
 
         assert_eq!(report.stop_reason, VmStopReason::SchedulerPassEnded);
-        assert!(!vm.halted);
+        assert!(vm.halted, "the old program stops before bootstrap reload");
         assert!(!vm.game_ended());
     }
 

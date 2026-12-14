@@ -100,15 +100,11 @@ This project belongs to `CrySirror` [project](https://github.com/xmoezzz/CrySirr
 
 ## Shinki embedded adaptation
 
-The `shinki` branch incorporates the Shinki adapter replay onto upstream
-`main` at `3ee43dab43854e2f9c614dd1d26213e17911d877`.
-`crates/shinki-emu-ethornell-rs` (package
-`shinki-emu-ethornell-rs`, library `shinki_emu_ethornell_rs`, plugin id
-`ethornell-rs`) is a thin ABI adapter around the
-original BGI VM, native media/audio/save implementation and GPU compositor.
-The standalone and embedded frontends share graph, text, ruby and modeless-UI
-composition. Embedded rendering reads the final offscreen GPU target; it does
-not create a window or present.
+The `shinki` branch integrates [upstream main at b1d5f3a0](https://github.com/xmoezzz/ethornell-rs/tree/b1d5f3a0038fdcb272d1b307db9c63a4a76fadfa).
+The `shinki-emu-ethornell-rs` crate uses the host-driven frontend on desktop
+and mobile. It calls the BGI runtime scheduler, reads the upstream CPU
+presenter and leases a copy of each published frame. The core uses the
+original audio system and releases it on the session thread.
 
 The ABI exports `shinki_emu_query`; static registration uses `QUERY`.
 The descriptor and probe share the format identifier `bgi-bp-arc`. This is a
@@ -133,7 +129,7 @@ scaling. Primary/secondary/middle ABI buttons 1/2/3 map to native 1/2/4.
 Keyboard semantics retain the original arrow/Enter/Space mapping and native
 edit-text handling. Wheel values retain fractional line detents.
 
-Each session owns a native worker, scheduler, GPU device and audio backend.
+Each session owns a native worker, scheduler, CPU presenter and audio backend.
 Focus loss clears held input without pausing the native player. Cancellation invalidates host window requests before join.
 CPU frame leases own immutable pixels independently of session shutdown.
 Close/reopen does not recreate an OS event loop. Native file/folder chooser

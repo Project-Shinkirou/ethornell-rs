@@ -749,7 +749,8 @@ fn run(
                 Command::Wake => {}
             }
         }
-        engine.shutdown().map_err(|error| error.to_string())
+        drop(engine);
+        Ok(())
     }));
     match result {
         Ok(Ok(())) => {

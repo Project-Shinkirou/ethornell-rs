@@ -897,7 +897,7 @@ mod tests {
         let (mut api, window) = runtime();
         let font = ethornell_render::FontProvider::load_system_cjk_font().unwrap();
         snapshot::with_font(&font, || {
-            api.draw_window_text_at_once(window, "Test", None);
+            api.draw_window_text_at_once(window, "Test", None, None);
             ethornell_vm::GraphApi::set_window_text_overlay_mask(&mut api, window, true);
             let pixel = |alpha| DecodedImage { width: 1, height: 1, rgba: vec![255, 0, 0, alpha] };
             api.set_selection_image_overlay(window, 0, pixel(0), 2, 0, 0);

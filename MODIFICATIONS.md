@@ -1,15 +1,10 @@
-# Upstream integration
+# ShinkiEMU integration
 
-The Shinki adapter was replayed onto upstream `main` at
-`3ee43dab43854e2f9c614dd1d26213e17911d877` (2026-11-05, `fix 0E`). The replay
-used Rust 1.98 and edition 2024. The previous integration base was
-`b5de417e4cff681bd2afb929e22e903d64602456`. The `shinki` merge preserves both
-the replay and the previous default history through
-`581fbafa7dbdb9fe6b4ecc7cfe09fd044632c1dd`.
+The adapter is based on upstream [b1d5f3a0](https://github.com/xmoezzz/ethornell-rs/tree/b1d5f3a0038fdcb272d1b307db9c63a4a76fadfa). The host-driven frontend reuses the original runtime scheduler, CPU presenter, archive reader and audio system. It provides direct-root probing, a bounded frame handoff, host dialogs, cancellation and display configuration. Dropping the embedded frontend calls upstream stop_all before releasing its audio system.
 
-The embedded frontend uses upstream's shared `frame_presenter` and refactored wgpu renderer, including gamma-space composition, text effects and frame budgets. Offscreen capture, explicit per-runtime fonts and encodings, host modal services, live child-thread completion and decoder-owned shutdown remain integrated.
+The adapter shares the native root-completion check with HostRuntime. It continues pumping a returned root while child threads remain live. A child interpreter termination uses the upstream scheduler report. Bootstrap replacement remains distinct from game termination.
 
-Message wrapping, ruby spans, continued-page cursors and caret placement pass the selected runtime font through the upstream layout helpers. Embedded bootstrap supplies its display encoding to the new runtime constructor and leaves native clock-jump filtering to the engine, including clock-freeze sections.
+Compatibility changes for legacy window text, active display modes, scaled sprites, DSC/LZARI and native user files are kept independently of the ABI. The history below records earlier integration stages.
 
 ## Replay record
 
@@ -82,7 +77,7 @@ The HD external private-container consumer and additional archive ownership, and
 The build script records the target and license inputs in `core-build.json`;
 the fork's Cargo workflow builds and tests the adapter.
 
-Core-side changes for embedding are the shared standalone/embedded composition, the offscreen embedded frontend, typed host dialogs, per-runtime font discovery and session-owned audio shutdown in `ethornell-app`, `ethornell-render` and `ethornell-audio`.
+The windowless frontend in `ethornell-app` handles typed host dialogs and game-local font discovery. The audio runtime is unchanged from upstream.
 
 The adapter accepts both macOS architectures and the iOS device/simulator triples. Its `rlib` exposes the Rust-path `QUERY` for static registration without an unmangled export; `diagnostic-bridge` enables the dynamic `shinki_emu_query` symbol for the `cdylib`. License inputs stay in `core-build.json`.
 

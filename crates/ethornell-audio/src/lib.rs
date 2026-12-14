@@ -140,7 +140,7 @@ fn read_u32(data: &[u8], offset: usize) -> Option<u32> {
 }
 
 pub struct AudioSystem<B: Backend = PlatformBackend> {
-    manager: Option<AudioManager<B>>,
+    manager: AudioManager<B>,
     volume: f64,
     channels: BTreeMap<i32, StaticSoundHandle>,
     /// Channels playing a sound that is decoded while it plays (movie
@@ -157,12 +157,7 @@ impl AudioSystem {
     pub fn output_ready(&mut self) -> Result<bool> {
         #[cfg(any(target_os = "android", target_os = "ios"))]
         {
-            self.manager
-                .as_mut()
-                .ok_or_else(|| EthornellError::Other("audio backend is closed".into()))?
-                .backend_mut()
-                .ready()
-                .map_err(EthornellError::Other)
+            self.manager.backend_mut().ready().map_err(EthornellError::Other)
         }
         #[cfg(not(any(target_os = "android", target_os = "ios")))]
         {
@@ -186,7 +181,7 @@ impl<B: Backend> AudioSystem<B> {
         let manager = AudioManager::new(settings)
             .map_err(|err| EthornellError::Other(format!("audio init failed: {err:?}")))?;
         Ok(Self {
-            manager: Some(manager),
+            manager,
             volume: 1.0,
             channels: BTreeMap::new(),
             streams: BTreeMap::new(),
@@ -195,18 +190,12 @@ impl<B: Backend> AudioSystem<B> {
         })
     }
 
-    pub fn shutdown(&mut self) -> Result<()> {
-        self.stop_all();
-        drop(self.manager.take());
-        Ok(())
-    }
-
-
-    /// Host lifecycle/focus pause, independent of script pause state.
+    /// Host lifecycle/focus pause, independent of each script sound's state.
+    /// Call on the engine's serial command thread. Success means queued, not
+    /// synchronous acknowledgement by the hardware callback. No stop/restart.
     pub fn host_suspend(&mut self) -> Result<()> {
         if !self.host_suspended {
-            self.manager.as_mut()
-                .ok_or_else(|| EthornellError::Other("audio backend is closed".into()))?
+            self.manager
                 .pause(immediate_tween())
                 .map_err(|err| EthornellError::Other(format!("audio suspend failed: {err}")))?;
             self.host_suspended = true;
@@ -219,7 +208,6 @@ impl<B: Backend> AudioSystem<B> {
     pub fn host_resume(&mut self) -> Result<()> {
         if self.host_suspended {
             self.manager
-                .as_mut().ok_or_else(|| EthornellError::Other("audio backend is closed".into()))?
                 .resume(immediate_tween())
                 .map_err(|err| EthornellError::Other(format!("audio resume failed: {err}")))?;
             self.host_suspended = false;
@@ -424,7 +412,6 @@ impl<B: Backend> AudioSystem<B> {
         self.stop_channel_now(channel)?;
         let handle = self
             .manager
-            .as_mut().ok_or_else(|| EthornellError::Other("audio backend is closed".into()))?
             .play(StreamingSoundData::from_decoder(decoder, settings))
             .map_err(|err| EthornellError::Other(format!("play audio stream failed: {err}")))?;
         self.streams.insert(channel, handle);
@@ -437,7 +424,6 @@ impl<B: Backend> AudioSystem<B> {
         self.stop_channel_now(channel)?;
         let handle = self
             .manager
-            .as_mut().ok_or_else(|| EthornellError::Other("audio backend is closed".into()))?
             .play(data)
             .map_err(|err| EthornellError::Other(format!("play audio bytes failed: {err}")))?;
         self.channels.insert(channel, handle);
@@ -513,7 +499,6 @@ impl<B: Backend> AudioSystem<B> {
         self.stop_channel_now(channel)?;
         let handle = self
             .manager
-            .as_mut().ok_or_else(|| EthornellError::Other("audio backend is closed".into()))?
             .play(data)
             .map_err(|err| EthornellError::Other(format!("play audio stream failed: {err}")))?;
         self.streams.insert(channel, handle);
@@ -661,7 +646,6 @@ impl<B: Backend> AudioSystem<B> {
         }
         let volume = volume.clamp(0.0, 1.0);
         self.manager
-            .as_mut().ok_or_else(|| EthornellError::Other("audio backend is closed".into()))?
             .main_track()
             .set_volume(volume, immediate_tween())
             .map_err(|err| EthornellError::Other(format!("audio volume failed: {err}")))?;
@@ -829,12 +813,6 @@ fn apply_decode_gain(data: &mut StaticSoundData, decode_gain: f64) {
         .into();
 }
 
-impl<B: Backend> Drop for AudioSystem<B> {
-    fn drop(&mut self) {
-        let _ = self.shutdown();
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -917,7 +895,7 @@ mod tests {
     }
 
     fn process(audio: &mut AudioSystem<MockBackend>, frames: usize) -> Vec<Frame> {
-        let backend = audio.manager.as_mut().unwrap().backend_mut();
+        let backend = audio.manager.backend_mut();
         backend.on_start_processing();
         (0..frames).map(|_| backend.process()).collect()
     }

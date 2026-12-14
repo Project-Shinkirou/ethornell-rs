@@ -1017,8 +1017,9 @@ impl HostRuntime {
 }
 
 impl RuntimeEngine {
-    fn normal_root_completion(&self) -> bool {
+    pub(super) fn normal_root_completion(&self) -> bool {
         self.vm.halted
+            && !self.vm.root_returned_with_live_children()
             && self.api.native_system.restart.is_none()
             && self.api.native_system.bootstrap_request.is_none()
             && self.last_report.as_ref().is_some_and(|report| matches!(

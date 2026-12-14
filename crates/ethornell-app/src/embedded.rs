@@ -177,8 +177,9 @@ impl Embedded {
     pub fn dimensions(&self) -> (u32, u32) {
         (self.runtime.api.screen_width.max(1) as u32, self.runtime.api.screen_height.max(1) as u32)
     }
-    pub fn is_finished(&self) -> bool { self.runtime.api.quit_requested }
-    pub fn shutdown(&mut self) -> Result<()> { self.audio.shutdown() }
+    pub fn is_finished(&self) -> bool {
+        self.runtime.api.quit_requested || self.runtime.normal_root_completion()
+    }
 
     pub fn input(&mut self, event: Input) -> Result<()> {
         let api = &mut self.runtime.api;
@@ -302,9 +303,7 @@ impl Embedded {
 
 impl Drop for Embedded {
     fn drop(&mut self) {
-        if let Err(error) = self.audio.shutdown() {
-            tracing::error!(%error, "native audio shutdown failed after joining workers");
-        }
+        self.audio.stop_all();
         DIALOG.with(|slot| *slot.borrow_mut() = None);
     }
 }

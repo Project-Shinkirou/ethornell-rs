@@ -510,14 +510,6 @@ impl Vm {
                 return Some(report);
             }
 
-            if report.stop_reason == VmStopReason::InterpreterTerminated {
-                // Native sub_48C990 ends the whole game on any CThread status 6,
-                // not only the CThread that returned it.
-                self.halted = true;
-                self.interpreter_terminated = true;
-                break;
-            }
-
             if report.stop_reason == VmStopReason::SwitchedThread {
                 let Some(target_thread_id) = requested_switch else {
                     break;
