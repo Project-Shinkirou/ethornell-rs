@@ -95,6 +95,7 @@ pub struct HostConfig {
     pub font_data: Option<Vec<u8>>,
     pub font_face_index: u32,
     pub gbk: bool,
+    pub hidpi_text: bool,
     pub backend: u32,
     pub strict: bool,
     pub trace: bool,
@@ -214,6 +215,7 @@ pub struct HostRuntime {
     policy: file_policy::FilePolicy,
     _writer_lock: file_policy::WriterLock,
     renderer: Option<Renderer<'static>>,
+    hidpi_text: bool,
     textures: BTreeMap<String, CachedGraphTexture>,
     presenter: frame_presenter::GpuPresenter,
     font: FontArc,
@@ -346,6 +348,7 @@ impl HostRuntime {
             policy,
             _writer_lock: writer_lock,
             renderer: None,
+            hidpi_text: config.hidpi_text,
             textures: BTreeMap::new(),
             presenter: frame_presenter::GpuPresenter::default(),
             font,
@@ -469,7 +472,7 @@ impl HostRuntime {
     pub fn show_console_notice(&mut self, text: Option<String>) -> Result<()> {
         if let Some(renderer) = self.renderer.as_mut() {
             renderer.set_notice(text);
-            renderer.render()?;
+            renderer.render(self.hidpi_text)?;
         }
         Ok(())
     }
@@ -864,7 +867,7 @@ impl HostRuntime {
         self.runtime.api.performance_profile.end(changed);
         #[cfg(target_os = "vita")]
         let render_start = Instant::now();
-        renderer.render()?;
+        renderer.render(self.hidpi_text)?;
         #[cfg(target_os = "vita")]
         if update_start.elapsed() >= Duration::from_millis(80)
             && (self.last_slow_frame_log == 0
@@ -1035,7 +1038,12 @@ impl RuntimeEngine {
         encoding: GameEncodings,
     ) -> Result<Self> {
         let (profile, pending_api_profile) = confirmed_native_profile(&manager, script, bytes)?;
-        let program = ethornell_script::parse_bp_program_profile(Some(script.into()),bytes,profile.abi);
+        let program = ethornell_script::parse_bp_program_with_layout(
+            Some(script.into()),
+            bytes,
+            profile.abi,
+            profile.getchar_layout(),
+        );
         let mut vm = ethornell_vm::Vm::with_main_thread_regions(
             profile.main_code_bytes,
             profile.main_data_bytes,
@@ -1051,6 +1059,7 @@ impl RuntimeEngine {
                 let mut api = RuntimeTraceApi::new_with_native_root(manager, root);
                 api.configure_native_sound_channels(profile.se_channels);
                 api.bp_profile=profile.abi;
+                api.getchar_layout = profile.getchar_layout();
                 api.initialize_display_mode(profile.display_modes);
                 api.modern_gradient_blur = profile.modern_gradient_blur;
                 api
@@ -1229,6 +1238,7 @@ mod tests {
                 font_data: None,
                 font_face_index: 0,
                 gbk: false,
+                hidpi_text: false,
                 backend: 0,
                 strict: false,
                 trace: false,
@@ -1326,6 +1336,7 @@ mod tests {
                 font_data: None,
                 font_face_index: 0,
                 gbk: true,
+                hidpi_text: false,
                 backend: 0,
                 strict: false,
                 trace: false,
@@ -1582,6 +1593,7 @@ mod tests {
             font_data: None,
             font_face_index: 0,
             gbk,
+            hidpi_text: false,
             backend: 0,
             strict: false,
             trace: false,

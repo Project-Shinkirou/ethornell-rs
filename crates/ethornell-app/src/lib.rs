@@ -7,6 +7,7 @@ use ethornell_image::{
 };
 use ethornell_render::{RenderCommand, Renderer, TextStyleSpan, TextureHandle};
 use ethornell_script::calls::known_call_arg_count;
+use ethornell_script::native_abi::GetcharLayout;
 use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
@@ -61,6 +62,7 @@ pub mod host_runtime;
 pub mod embedded;
 pub mod localization;
 mod input_state;
+pub mod launcher_settings;
 mod mp4_movie;
 mod native_background;
 mod native_background_effect;
@@ -98,6 +100,7 @@ mod runtime_frontend;
 mod scenario;
 mod scene;
 mod snapshot;
+mod game_config;
 mod text_encoding;
 pub use text_encoding::TextEncoding;
 use text_encoding::GameEncodings;
@@ -169,6 +172,7 @@ fn run_window(
     _: Option<String>,
     _: Option<Vec<u8>>,
     _: Option<RuntimeEngine>,
+    _: bool,
 ) -> Result<()> {
     Err(EthornellError::Other(
         "desktop frontend disabled; use HostRuntime".into(),
@@ -231,6 +235,7 @@ fn configured_game_id(manager: &ResourceManager) -> (String, &'static str) {
 }
 #[derive(Clone, Copy)]
 struct NativeRuntimeProfile {
+    known_getchar_layout: Option<GetcharLayout>,
     abi: ethornell_vm::NativeAbiProfile,
     se_channels: usize,
     modern_gradient_blur: bool,
@@ -243,6 +248,7 @@ struct NativeRuntimeProfile {
 impl Default for NativeRuntimeProfile {
     fn default() -> Self {
         Self {
+            known_getchar_layout: None,
             abi: ethornell_vm::NativeAbiProfile::Tayutama,
             se_channels: 64,
             modern_gradient_blur: false,
@@ -254,33 +260,104 @@ impl Default for NativeRuntimeProfile {
     }
 }
 
+impl NativeRuntimeProfile {
+    fn getchar_layout(self) -> GetcharLayout {
+        self.known_getchar_layout.unwrap_or_else(|| self.abi.getchar_layout())
+    }
+}
+
+pub struct NativeProfileResolution {
+    profile: NativeRuntimeProfile,
+    pending_api_profile: Option<script_api_profile::PendingProfile>,
+    missing_layout: Option<EthornellError>,
+}
+
+impl NativeProfileResolution {
+    fn confirm(self) -> Result<(NativeRuntimeProfile, Option<script_api_profile::PendingProfile>)> {
+        if let Some(error) = self.missing_layout {
+            return Err(error);
+        }
+        Ok((self.profile, self.pending_api_profile))
+    }
+
+    /// Retain version-derived opcode layouts when the full runtime ABI is unavailable.
+    pub fn for_bp_inspection(self) -> (ethornell_vm::NativeAbiProfile, GetcharLayout) {
+        if let Some(error) = self.missing_layout {
+            tracing::warn!(%error, "using the default BP grammar for inspection");
+        }
+        (self.profile.abi, self.profile.getchar_layout())
+    }
+
+    pub fn for_bp_execution(self) -> Result<(ethornell_vm::NativeAbiProfile, GetcharLayout)> {
+        let (profile, _) = self.confirm()?;
+        Ok((profile.abi, profile.getchar_layout()))
+    }
+}
+
+/// Use the runtime's engine identification when inspecting archived or extracted BP scripts.
+pub fn game_bp_profile(manager: &ResourceManager) -> Result<NativeProfileResolution> {
+    // Inspection also accepts archive sets without an IPL. Use the same
+    // language view as startup whenever the set does provide one.
+    let view = manager
+        .for_native_bootstrap(manager.archive_language())
+        .ok();
+    let manager = view.as_ref().unwrap_or(manager);
+    let bootstrap = manager
+        .find_in_archive("system.arc", "ipl._bp")
+        .map(|entry| manager.read_by_entry_decoded(&entry))
+        .transpose()?
+        .unwrap_or_default();
+    resolve_native_profile(manager, "system.arc:ipl._bp", &bootstrap)
+}
+
 fn confirmed_native_profile(
     manager: &ResourceManager,
     script: &str,
     bootstrap: &[u8],
 ) -> Result<(NativeRuntimeProfile, Option<script_api_profile::PendingProfile>)> {
+    resolve_native_profile(manager, script, bootstrap)?.confirm()
+}
+
+fn resolve_native_profile(
+    manager: &ResourceManager,
+    script: &str,
+    bootstrap: &[u8],
+) -> Result<NativeProfileResolution> {
     let resource_profile = resource_native_profile(manager, bootstrap);
-    let mut profile = resource_profile.unwrap_or_default();
-    let unavailable = match native_profile::apply(manager, &mut profile)? {
-        native_profile::ProfileInspection::Confirmed => return Ok((profile, None)),
+    let mut resolution = NativeProfileResolution {
+        profile: resource_profile.unwrap_or_default(),
+        pending_api_profile: None,
+        missing_layout: None,
+    };
+    let unavailable = match native_profile::apply(manager, &mut resolution.profile)? {
+        native_profile::ProfileInspection::Confirmed => return Ok(resolution),
         native_profile::ProfileInspection::Unavailable(error) => error,
     };
     if resource_profile.is_some() {
-        return Ok((profile, None));
+        return Ok(resolution);
     }
-    match script_api_profile::detect(manager, script, bootstrap) {
-        Ok(Some((mut selected, pending))) => {
-            selected.display_modes = profile.display_modes;
-            return Ok((selected, pending));
-        }
-        Err(error) => tracing::warn!(%error, "could not analyze BP modules for API set selection"),
-        Ok(None) => {}
+    let fallback = match script_api_profile::configured(manager, script, bootstrap)? {
+        Some(selected) => Some((selected, None)),
+        None => match script_api_profile::detect(manager, script, bootstrap) {
+            Ok(selected) => selected,
+            Err(error) => {
+                tracing::warn!(%error, "could not analyze BP modules for API set selection");
+                None
+            }
+        },
+    };
+    if let Some((mut selected, pending)) = fallback {
+        selected.known_getchar_layout = resolution.profile.known_getchar_layout;
+        selected.display_modes = resolution.profile.display_modes;
+        resolution.profile = selected;
+        resolution.pending_api_profile = pending;
+        return Ok(resolution);
     }
-    if let Some(error) = unavailable {
-        return Err(error);
+    if unavailable.is_none() {
+        tracing::warn!(abi = ?resolution.profile.abi, "retaining legacy default profile without confirmed layout");
     }
-    tracing::warn!(abi = ?profile.abi, "retaining legacy default profile without confirmed layout");
-    Ok((profile, None))
+    resolution.missing_layout = unavailable;
+    Ok(resolution)
 }
 
 fn resource_native_profile(manager: &ResourceManager, bootstrap: &[u8]) -> Option<NativeRuntimeProfile> {
@@ -299,7 +376,10 @@ fn resource_native_profile(manager: &ResourceManager, bootstrap: &[u8]) -> Optio
     };
     let expected_title = match (bootstrap.len(), fingerprint(bootstrap)) {
         (10176, CONFIRMED_BOOTSTRAP_FNV) => {
-            Some((CONFIRMED_TITLE_LEN, CONFIRMED_TITLE_FNV, amachoco))
+            Some((CONFIRMED_TITLE_LEN, CONFIRMED_TITLE_FNV, NativeRuntimeProfile {
+                known_getchar_layout: Some(GetcharLayout::WithByteCount),
+                ..amachoco
+            }))
         }
         // Animal Panic 48A5E0 -> 498990 -> 464000: the resource-mode
         // selector matches, without importing unrelated later text signatures.
@@ -340,6 +420,7 @@ fn resource_native_profile(manager: &ResourceManager, bootstrap: &[u8]) -> Optio
             0x0ea897ebfe086a0a,
             NativeRuntimeProfile {
                 abi: ethornell_vm::NativeAbiProfile::HaremKingdom,
+                known_getchar_layout: Some(GetcharLayout::WithByteCount),
                 ..NativeRuntimeProfile::default()
             },
         )),
@@ -390,6 +471,7 @@ const CONFIRMED_TITLE_LEN: usize = 26272;
 pub struct AppConfig {
     /// Overrides the BCS code page from the environment or game configuration.
     pub text_encoding: Option<TextEncoding>,
+    pub hidpi_text: bool,
     pub game_root: GameRoot,
     pub trace: bool,
     pub fail_on_stub: bool,
@@ -490,13 +572,22 @@ pub fn run(config: AppConfig) -> Result<()> {
         .force_text_test
         .then(|| "こんにちは\nHello Ethornell".to_string());
     if headless {
-        run_headless("ethornell-rs runtime", image, text, bgm.ok(), runtime)
+        snapshot::with_font_fallback(&font, &ethornell_render::FontFallback::system(&font), || {
+            run_headless("ethornell-rs runtime", image, text, bgm.ok(), runtime)
+        })
     } else {
         let mut runtime = runtime;
         if let Some(runtime) = runtime.as_mut() {
             runtime.use_host_clock();
         }
-        run_window("ethornell-rs runtime", image, text, bgm.ok(), runtime)
+        run_window(
+            "ethornell-rs runtime",
+            image,
+            text,
+            bgm.ok(),
+            runtime,
+            config.hidpi_text,
+        )
     }
 }
 
@@ -509,6 +600,7 @@ pub fn view_image_file(path: &Path) -> Result<()> {
         None,
         None,
         None,
+        false,
     )
 }
 
@@ -1071,6 +1163,8 @@ struct RuntimeTraceApi {
     window_surface_height: i32,
     engine_time_ms: u64,
     presentation_state: i32,
+    #[cfg(all(target_os = "macos", feature = "desktop-window"))]
+    presentation_requested: bool,
     performance_profile: RuntimePerformanceProfile,
     /// dword_518930, filled on first use (sub_46F100 measures the clock for
     /// one second).
@@ -1531,6 +1625,7 @@ struct RuntimeTraceApi {
     shader_effect_enabled: bool,
     native_system: native_system::NativeSystemState,
     bp_profile: ethornell_vm::NativeAbiProfile,
+    getchar_layout: GetcharLayout,
     native_user: native_user::NativeUserState,
     native_effect: native_effect::NativeEffectState,
     /// Portable backend for Windows-only registry/installer metadata. Native
@@ -1603,6 +1698,8 @@ impl RuntimeTraceApi {
             window_surface_height: 0,
             engine_time_ms: 0,
             presentation_state: 0,
+            #[cfg(all(target_os = "macos", feature = "desktop-window"))]
+            presentation_requested: false,
             performance_profile: RuntimePerformanceProfile::default(),
             graphics_capabilities: None,
             object_cache_budget_size: (800, 600),
@@ -1941,6 +2038,7 @@ impl RuntimeTraceApi {
             shader_effect_enabled: false,
             native_system: native_system::NativeSystemState::default(),
             bp_profile: ethornell_vm::NativeAbiProfile::Tayutama,
+            getchar_layout: Default::default(),
             native_user: native_user::NativeUserState::default(),
             native_effect: native_effect::NativeEffectState::default(),
             platform_store: platform::PortablePlatformStore::from_environment(),
@@ -2962,7 +3060,12 @@ impl RuntimeTraceApi {
             return program.clone();
         }
         let program = match self.manager.read_decoded_from_archive(archive, file) {
-            Ok(bytes) => ethornell_script::parse_bp_program_profile(Some(key.clone()), &bytes,self.bp_profile),
+            Ok(bytes) => ethornell_script::parse_bp_program_with_layout(
+                Some(key.clone()),
+                &bytes,
+                self.bp_profile,
+                self.getchar_layout,
+            ),
             Err(err) => {
                 if file_policy::restricted() {
                     self.host
@@ -10536,7 +10639,12 @@ impl RuntimeEngine {
         encoding: GameEncodings,
     ) -> Result<Self> {
         let (profile, pending_api_profile) = confirmed_native_profile(&manager, script, bytes)?;
-        let program = ethornell_script::parse_bp_program_profile(Some(script.to_string()), bytes,profile.abi);
+        let program = ethornell_script::parse_bp_program_with_layout(
+            Some(script.to_string()),
+            bytes,
+            profile.abi,
+            profile.getchar_layout(),
+        );
         let mut vm = ethornell_vm::Vm::with_main_thread_regions(
             profile.main_code_bytes,
             profile.main_data_bytes,
@@ -10552,6 +10660,7 @@ impl RuntimeEngine {
                 let mut api = RuntimeTraceApi::new_with_native_root(manager, native_root);
                 api.configure_native_sound_channels(profile.se_channels);
                 api.bp_profile=profile.abi;
+                api.getchar_layout = profile.getchar_layout();
                 api.modern_gradient_blur = profile.modern_gradient_blur;
                 api.initialize_display_mode(profile.display_modes);
                 api.native_dialog_presentation = native_dialog_presentation;
@@ -17828,7 +17937,7 @@ mod input_tests {
         let Value::Int(window) = call_graph(&mut api, 0x90, 0x80, &mut create).unwrap() else {
             panic!("window");
         };
-        api.draw_window_text_at_once(window, "kept", None);
+        api.draw_window_text_at_once(window, "kept", None, None);
         let mut fill = vec![Value::Int(window), Value::Int(0x80123456_u32 as i32)];
         call_graph(&mut api, 0x92, 0x8a, &mut fill).unwrap();
         assert_eq!(
@@ -18202,10 +18311,32 @@ mod input_tests {
     }
 
     #[test]
-    fn empty_styled_message_wait_preserves_the_already_drawn_text_style() {
+    fn control_only_styled_message_wait_preserves_the_already_drawn_text_style() {
+        for profile in [
+            ethornell_vm::NativeAbiProfile::Tayutama,
+            ethornell_vm::NativeAbiProfile::ModernFused,
+        ] {
+            for (wait, layout_suffix) in [
+                ("", ""),
+                ("\r", ""),
+                ("\x02", ""),
+                ("\n", "\n"),
+                ("\u{200b}", "\u{200b}"),
+            ] {
+                assert_styled_message_wait(profile, wait, layout_suffix);
+            }
+        }
+    }
+
+    fn assert_styled_message_wait(
+        profile: ethornell_vm::NativeAbiProfile,
+        wait_text: &str,
+        layout_suffix: &str,
+    ) {
         let manager =
             ethornell_archive::ResourceManager::open_game(env!("CARGO_MANIFEST_DIR")).unwrap();
         let mut api = super::RuntimeTraceApi::new(manager);
+        api.bp_profile = profile;
         let window = message_window(&mut api);
         api.surface_text_states.entry(window).or_default().font_size = 28;
         // Draw a coloured sentence with a black edge, then install a wait
@@ -18227,12 +18358,16 @@ mod input_tests {
         ]
         .map(Value::Int)
         .to_vec();
-        wait[1] = Value::Str(String::new());
+        wait[1] = Value::Str(wait_text.into());
         call_graph(&mut api, 0x92, 0x90, &mut wait).unwrap();
         api.tick_text(10_000);
 
         let after = &api.text_nodes[&node];
-        assert_eq!(after.text, before.text);
+        assert_eq!(
+            after.text,
+            format!("{}{layout_suffix}", before.text),
+            "{profile:?} {wait_text:?}"
+        );
         assert_eq!(
             after.color, before.color,
             "a wait must not recolour committed glyphs"
@@ -18248,7 +18383,7 @@ mod input_tests {
         );
         assert!(
             api.native_message_active,
-            "the empty call must still install the message wait"
+            "the control-only call must still install the message wait"
         );
     }
 
@@ -23583,7 +23718,7 @@ impl ethornell_vm::SysApi for RuntimeTraceApi {
         }
         runtime_file_path_from_root(&self.manager, &self.native_root, path)
             .as_deref()
-            .is_some_and(platform::test_path_writable)
+            .is_some_and(ethornell_core::directory_is_readable_and_writable)
     }
     fn begin_host_request(
         &mut self,
@@ -23682,6 +23817,11 @@ impl ethornell_vm::SysApi for RuntimeTraceApi {
     }
 
     fn presentation_state(&mut self) -> i32 {
+        #[cfg(all(target_os = "macos", feature = "desktop-window"))]
+        {
+            // A script can wait for the next present even if the scene is static.
+            self.presentation_requested = true;
+        }
         self.presentation_state
     }
 
@@ -29750,21 +29890,20 @@ impl ethornell_vm::GraphApi for RuntimeTraceApi {
                 // Source order (object, text, colour, _, _, _, five style
                 // fields): the system scripts pass their text colour setting
                 // and its edge style here.
-                if args.len() == 11 {
+                let style = (args.len() == 11).then(|| {
                     let int = |index: usize| value_to_i32(&args[index]);
-                    self.set_message_text_style(
+                    self.message_text_style(
                         target,
-                        text.as_deref().unwrap_or_default(),
                         int(8),
                         [int(4), int(3), int(2), int(1), int(0)],
-                    );
-                }
+                    )
+                });
                 // 444EA0 -> 416C30: final formatter flag reserves one
                 // font cell for centred text, including immediate skip draws.
                 self.surface_text_states.entry(target).or_default().alignment_reserve_cell =
                     args.get(5).map(value_to_i32).unwrap_or_default() != 0;
                 if let Some(text) = text.as_deref() {
-                    self.draw_formatted_window_text(target, text, text_encoding);
+                    self.draw_formatted_window_text(target, text, text_encoding, style);
                 }
                 tracing::debug!(
                     target,
@@ -29821,15 +29960,14 @@ impl ethornell_vm::GraphApi for RuntimeTraceApi {
                 }
                 // Source order (object, text, colour, _, _, _, five style
                 // fields, ...), the same head as Graph92:91.
-                if args.len() == 15 {
+                let style = (args.len() == 15).then(|| {
                     let int = |index: usize| value_to_i32(&args[index]);
-                    self.set_message_text_style(
+                    self.message_text_style(
                         target,
-                        text.as_deref().unwrap_or_default(),
                         int(12),
                         [int(8), int(7), int(6), int(5), int(4)],
-                    );
-                }
+                    )
+                });
                 // Itsusora 444D60 -> 44B9A0 -> 41DAA0: the operand
                 // after the ruby controls reserves the alignment end cell.
                 self.surface_text_states.entry(target).or_default().alignment_reserve_cell =
@@ -29839,7 +29977,12 @@ impl ethornell_vm::GraphApi for RuntimeTraceApi {
                     // CDspObjWindow. The target has no title-departure or
                     // preselected-message-surface gate here.
                     self.native_message_surface_target = Some(target);
-                    self.start_native_message_with_encoding(text.clone(), Some(target), text_encoding);
+                    self.start_native_message_with_encoding(
+                        text.clone(),
+                        Some(target),
+                        text_encoding,
+                        style,
+                    );
                     let class = if self
                         .graph_surfaces
                         .get(&target)
@@ -31621,11 +31764,12 @@ pub fn view_resource_image(game_root: GameRoot, name: String) -> Result<()> {
         Some(name),
         None,
         None,
+        false,
     )
 }
 
 pub fn run_text_test(text: String) -> Result<()> {
-    run_window("ethornell-rs text-test", None, Some(text), None, None)
+    run_window("ethornell-rs text-test", None, Some(text), None, None, false)
 }
 
 fn load_runtime_image(manager: &ResourceManager) -> Result<DecodedImage> {

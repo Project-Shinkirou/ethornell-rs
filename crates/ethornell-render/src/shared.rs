@@ -110,7 +110,27 @@ pub struct TextGlow {
     pub concentration: u32,
 }
 
-#[derive(Debug, Clone)]
+impl TextGlow {
+    pub(crate) fn at_raster_scale(mut self, scale: f32) -> Self {
+        if scale != 1.0 {
+            self.radius_x = (self.radius_x as f32 * scale).round() as u32;
+            self.radius_y = (self.radius_y as f32 * scale).round() as u32;
+        }
+        self
+    }
+}
+
+pub(crate) fn text_raster_scale(hidpi_text: bool, scale_x: f32, scale_y: f32) -> f32 {
+    if hidpi_text {
+        // Round up to eighths to reuse rasterizations while resizing. Bound
+        // cached text textures to about four times their original pixel area.
+        (scale_x.max(scale_y).clamp(1.0, 2.0) * 8.0).ceil() / 8.0
+    } else {
+        1.0
+    }
+}
+
+#[derive(Debug, Clone, PartialEq)]
 pub enum RenderCommand {
     Clear {
         color: [f32; 4],
@@ -434,6 +454,10 @@ pub(crate) fn rasterize_text_with_cache(
                 })
                 .unwrap_or(base_rgba);
             let resolved = fallback.resolve(font, ch);
+            let Some(id) = resolved.id else {
+                char_index += 1;
+                continue;
+            };
             let scale = resolved.scale(px_height);
             let qx = (cursor_x * 4.0).round() as i32;
             let origin_x = qx.div_euclid(4);
@@ -441,7 +465,7 @@ pub(crate) fn rasterize_text_with_cache(
             let advance = resolved.advance(px_height);
             if let Some(cache) = glyph_cache.as_deref_mut() {
                 let cached =
-                    cache.get_or_rasterize(&resolved.font, resolved.id, scale, sub_x, sub_y);
+                    cache.get_or_rasterize(&resolved.font, id, scale, sub_x, sub_y);
                 let bw = cached.width as usize;
                 let bh = cached.height as usize;
                 if bw > 0 && bh > 0 {
@@ -523,9 +547,7 @@ pub(crate) fn rasterize_text_with_cache(
                     }
                 }
             } else {
-                let glyph = resolved
-                    .id
-                    .with_scale_and_position(scale, ab_glyph::point(cursor_x, baseline_y));
+                let glyph = id.with_scale_and_position(scale, ab_glyph::point(cursor_x, baseline_y));
                 if let Some(outlined) = resolved.font.outline_glyph(glyph) {
                     let bounds = outlined.px_bounds();
                     outlined.draw(|gx, gy, coverage| {
@@ -659,6 +681,15 @@ fn measure_line(font: &FontArc, fallback: &FontFallback, text: &str, px_height: 
 #[cfg(test)]
 mod font_size_tests {
     use super::*;
+
+    #[test]
+    fn text_raster_scale_follows_the_viewport_when_enabled() {
+        assert_eq!(text_raster_scale(false, 2.0, 2.0), 1.0);
+        assert_eq!(text_raster_scale(true, 0.8, 0.8), 1.0);
+        assert_eq!(text_raster_scale(true, 1.4, 1.4), 1.5);
+        assert_eq!(text_raster_scale(true, 1.5, 1.75), 1.75);
+        assert_eq!(text_raster_scale(true, 3.0, 3.0), 2.0);
+    }
 
     #[test]
     #[ignore = "requires ETHORNELL_FONT_TEST_SOURCE pointing to a runtime CJK font"]

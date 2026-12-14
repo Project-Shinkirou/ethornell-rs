@@ -74,6 +74,19 @@ Both keys accept `sjis`, `gbk`, and `utf8`. `system_nls` defaults to CP932.
 When `nls` is absent it inherits the system setting. On desktop the
 `--text-encoding` option overrides `ETHORNELL_TEXT_ENCODING` and `nls`.
 
+When several API sets fit the scripts, you can select a verified one in the
+game's `config.toml`. For Wonderful Everyday Steam build 2269636 discussed in
+[#159](https://github.com/xmoezzz/ethornell-rs/issues/159), add this setting to
+the existing `[game]` table.
+
+```toml
+[game]
+api-set = "anipani"
+```
+
+The engine checks the setting against the BP scripts. A confirmed executable
+or resource profile takes precedence.
+
 ## Claims
 <p align="center">
   <img src="icon/crysirror.svg" width="160" height="160" alt="CrySirror logo">
