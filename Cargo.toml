@@ -48,7 +48,3 @@ image = { version = "0.25", default-features = false, features = ["png", "jpeg",
 bytemuck = { version = "1", features = ["derive"] }
 ab_glyph = "0.2"
 ttf-parser = { version = "0.25", default-features = false, features = ["std"] }
-
-[patch.crates-io]
-# Match the Android context-aware CPAL pin used by the integrated core.
-cpal = { git = "https://github.com/Project-Shinkirou/cpal.git", rev = "ecfda841a9140d60bbec1630d47ca91f1a77b8f3" }

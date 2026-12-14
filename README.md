@@ -161,12 +161,7 @@ It joins the desktop device watcher and adds an explicit gameplay-thread
 decoder owner. Native audio shutdown drops the manager/device first, then
 cancels and joins all registered movie-audio decoders. No joins run in the
 realtime callback and dropping a playback handle still leaves playback alone.
-The root patches CPAL 0.15.3 to
-`Project-Shinkirou/cpal@ecfda841a9140d60bbec1630d47ca91f1a77b8f3` (upstream
-`ac6cbb2ba55e61665a35ab88ae136a83380d1354`, original Apache-2.0 license).
-Its WASAPI stream destructor also joins when the Terminate channel is already
-disconnected. Integrating workspaces must repeat this root-level patch because
-Cargo ignores dependency-local patches.
+Native audio uses crates.io CPAL 0.15.3 under Apache-2.0.
 
 Build the Windows adapter from the fork checkout with Rust 1.99 or newer
 and MSVC build tools:
