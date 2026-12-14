@@ -27,7 +27,6 @@ use kira::sound::streaming::{StreamingSoundData, StreamingSoundHandle, Streaming
 use kira::sound::{
     FromFileError, PlaybackPosition, PlaybackState,
     static_sound::{StaticSoundData, StaticSoundHandle, StaticSoundSettings},
-    streaming::DecoderOwner,
 };
 
 /// A sound decoded while it plays. kira streams on a decoder thread, which
@@ -142,7 +141,6 @@ fn read_u32(data: &[u8], offset: usize) -> Option<u32> {
 
 pub struct AudioSystem<B: Backend = PlatformBackend> {
     manager: Option<AudioManager<B>>,
-    decoder_owner: DecoderOwner,
     volume: f64,
     channels: BTreeMap<i32, StaticSoundHandle>,
     /// Channels playing a sound that is decoded while it plays (movie
@@ -189,7 +187,6 @@ impl<B: Backend> AudioSystem<B> {
             .map_err(|err| EthornellError::Other(format!("audio init failed: {err:?}")))?;
         Ok(Self {
             manager: Some(manager),
-            decoder_owner: DecoderOwner::new(),
             volume: 1.0,
             channels: BTreeMap::new(),
             streams: BTreeMap::new(),
@@ -198,29 +195,10 @@ impl<B: Backend> AudioSystem<B> {
         })
     }
 
-    /// Suspend only playing channels, preserving script-owned pause state.
-    pub fn suspend_playing(&mut self) -> Vec<i32> {
-        let mut channels = Vec::new();
-        for (&channel, handle) in &self.channels {
-            if handle.state() == PlaybackState::Playing { channels.push(channel); }
-        }
-        for (&channel, handle) in &self.streams {
-            if handle.state() == PlaybackState::Playing { channels.push(channel); }
-        }
-        for &channel in &channels { self.pause_channel(channel, true, 0); }
-        channels
-    }
-
-    pub fn resume_suspended(&mut self, channels: &[i32]) {
-        for &channel in channels { self.pause_channel(channel, false, 0); }
-    }
-
-    /// Quiesce the device callback/watcher before joining streaming decoders.
     pub fn shutdown(&mut self) -> Result<()> {
         self.stop_all();
         drop(self.manager.take());
-        self.decoder_owner.stop_and_join()
-            .map_err(|_| EthornellError::Other("audio decoder thread panicked".into()))
+        Ok(())
     }
 
 
@@ -447,7 +425,7 @@ impl<B: Backend> AudioSystem<B> {
         let handle = self
             .manager
             .as_mut().ok_or_else(|| EthornellError::Other("audio backend is closed".into()))?
-            .play(StreamingSoundData::from_decoder(decoder, settings).with_decoder_owner(&mut self.decoder_owner))
+            .play(StreamingSoundData::from_decoder(decoder, settings))
             .map_err(|err| EthornellError::Other(format!("play audio stream failed: {err}")))?;
         self.streams.insert(channel, handle);
         Ok(true)
@@ -536,7 +514,7 @@ impl<B: Backend> AudioSystem<B> {
         let handle = self
             .manager
             .as_mut().ok_or_else(|| EthornellError::Other("audio backend is closed".into()))?
-            .play(data.with_decoder_owner(&mut self.decoder_owner))
+            .play(data)
             .map_err(|err| EthornellError::Other(format!("play audio stream failed: {err}")))?;
         self.streams.insert(channel, handle);
         Ok(())

@@ -134,8 +134,7 @@ Keyboard semantics retain the original arrow/Enter/Space mapping and native
 edit-text handling. Wheel values retain fractional line detents.
 
 Each session owns a native worker, scheduler, GPU device and audio backend.
-Pause/suspend freezes engine time and playing audio channels; focus loss
-clears held input. Cancellation invalidates host window requests before join.
+Focus loss clears held input without pausing the native player. Cancellation invalidates host window requests before join.
 CPU frame leases own immutable pixels independently of session shutdown.
 Close/reopen does not recreate an OS event loop. Native file/folder chooser
 requests and desktop-wallpaper changes currently fail explicitly in embedded
@@ -150,18 +149,9 @@ and gameplay continues, without acknowledging a successful warp or updating
 actual Host cursor state. Cancellation, stale context, malformed protocol and
 other window/modal operations remain errors.
 
-Dependencies are exact git revisions: `shinki-emu-abi` (C ABI v3) and
-`shinki-emu-build` from
-`Project-Shinkirou/ShinkiEMU-CoreKit@58d00070ebe02030de1cde9e3d91abd696201067`,
-and Kira 0.8.7 from
-`Project-Shinkirou/kira@da8668fcd5e543eec2e9ea9871b310276e09fdc5`. The Kira fix
-is separate from the adapter, based on upstream
-`f46857e121872416fba0d539ff3d59aa99876fb8`, retaining its MIT/Apache-2.0 files.
-It joins the desktop device watcher and adds an explicit gameplay-thread
-decoder owner. Native audio shutdown drops the manager/device first, then
-cancels and joins all registered movie-audio decoders. No joins run in the
-realtime callback and dropping a playback handle still leaves playback alone.
-Native audio uses crates.io CPAL 0.15.3 under Apache-2.0.
+The ABI and build helper use ShinkiEMU-CoreKit at
+`58d00070ebe02030de1cde9e3d91abd696201067`. The audio backend uses crates.io
+Kira 0.8.7 (MIT or Apache-2.0) and CPAL 0.15.3 (Apache-2.0).
 
 Build the Windows adapter from the fork checkout with Rust 1.99 or newer
 and MSVC build tools:
@@ -176,7 +166,7 @@ font overrides come from the user's game tree.
 
 For manual acceptance, load `target/x86_64-pc-windows-msvc/release/shinki_emu_ethornell_rs.dll`
 in the integrated Shinki Manager using an authorized game copy and isolated user
-files. Exercise title/menu, dialogue, native save/load, pause/resume and
+files. Exercise title/menu, dialogue, native save/load, focus changes and
 close/reopen through the real Manager window. Run acceptance manually, without
 automated input or screenshot drivers.
 

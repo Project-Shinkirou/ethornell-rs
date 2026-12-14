@@ -598,7 +598,6 @@ struct Shared {
 }
 enum Command {
     Input(Vec<(Input, Option<u64>)>),
-    Pause(bool),
     Wake,
 }
 struct Handle {
@@ -673,11 +672,7 @@ fn run(
         {
             let mut state = shared.state.lock().unwrap_or_else(|e| e.into_inner());
             state.info = info;
-            state.status = if engine.is_paused() {
-                SESSION_PAUSED
-            } else {
-                SESSION_RUNNING
-            };
+            state.status = SESSION_RUNNING;
         }
         if ready.send(Ok(info)).is_err() {
             return Ok(());
@@ -723,8 +718,6 @@ fn run(
                     let mut state = shared.state.lock().unwrap_or_else(|e| e.into_inner());
                     state.status = if engine.is_finished() {
                         SESSION_FINISHED
-                    } else if engine.is_paused() {
-                        SESSION_PAUSED
                     } else {
                         SESSION_RUNNING
                     };
@@ -753,7 +746,6 @@ fn run(
                         }
                     }
                 }
-                Command::Pause(paused) => engine.pause(paused),
                 Command::Wake => {}
             }
         }
@@ -1202,29 +1194,19 @@ fn send(handle: &Handle, command: Command, full: &str) -> Result<(), (Status, St
         }
     }
 }
-unsafe extern "C" fn control(session: Session, command: u32, error: *mut Error) -> Status {
+unsafe extern "C" fn control(session: Session, _command: u32, error: *mut Error) -> Status {
     boundary(error, || {
         let handle = unsafe { handle(session)? };
-        let pause = match command {
-            CONTROL_PAUSE => true,
-            CONTROL_RESUME => false,
-            _ => {
-                return Err(failure(
-                    UNSUPPORTED,
-                    "control not supported; reopen to restart native VM",
-                ));
-            }
-        };
         let status = handle
             .shared
             .state
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .status;
-        if status == SESSION_FINISHED {
-            return Ok(());
+        if status == SESSION_FAILED {
+            return Err(failure(INVALID_STATE, "native worker stopped"));
         }
-        send(handle, Command::Pause(pause), "native command queue is full")
+        Err(failure(UNSUPPORTED, "unsupported session control"))
     })
 }
 unsafe extern "C" fn state(
@@ -1542,13 +1524,13 @@ mod session_lifecycle_tests {
     }
 
     #[test]
-    fn finished_session_accepts_and_drops_input_and_control_then_closes() {
+    fn finished_session_drops_input_and_rejects_unsupported_controls() {
         let session = stopped_session(SESSION_FINISHED);
         let event: InputEvent = unsafe { std::mem::zeroed() };
         let mut error: Error = unsafe { std::mem::zeroed() };
         assert_eq!(unsafe { input(session, &event, 1, &mut error) }, OK);
-        assert_eq!(unsafe { control(session, CONTROL_PAUSE, &mut error) }, OK);
-        assert_eq!(unsafe { control(session, CONTROL_RESUME, &mut error) }, OK);
+        assert_eq!(unsafe { control(session, CONTROL_PAUSE, &mut error) }, UNSUPPORTED);
+        assert_eq!(unsafe { control(session, CONTROL_RESUME, &mut error) }, UNSUPPORTED);
         assert_eq!(unsafe { close(session, &mut error) }, OK);
     }
 

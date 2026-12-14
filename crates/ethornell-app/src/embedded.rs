@@ -134,9 +134,6 @@ pub struct Embedded {
     audio: AudioSystem,
     input: VecDeque<RuntimeInputEvent>,
     host: Rc<RefCell<dyn HostWindow>>,
-    suspended_audio: Vec<i32>,
-    paused: bool,
-    suspended: bool,
     last_frame: Instant,
 }
 
@@ -174,35 +171,14 @@ impl Embedded {
         check_cancelled()?;
         DIALOG.with(|slot| *slot.borrow_mut() = Some(DialogBridge { host: host.clone(), error: None }));
         Ok(Self { runtime, presenter: presentation::CpuPresenter::default(), font, audio, input: VecDeque::new(), host,
-            suspended_audio: Vec::new(), paused: false, suspended: false, last_frame: Instant::now() })
+            last_frame: Instant::now() })
     }
 
     pub fn dimensions(&self) -> (u32, u32) {
         (self.runtime.api.screen_width.max(1) as u32, self.runtime.api.screen_height.max(1) as u32)
     }
-    pub fn is_paused(&self) -> bool { self.paused || self.suspended }
     pub fn is_finished(&self) -> bool { self.runtime.api.quit_requested }
     pub fn shutdown(&mut self) -> Result<()> { self.audio.shutdown() }
-
-    fn set_pause_state(&mut self, paused: bool, suspended: bool) {
-        let before = self.is_paused();
-        self.paused = paused;
-        self.suspended = suspended;
-        match (before, self.is_paused()) {
-            (false, true) => {
-                self.suspended_audio = self.audio.suspend_playing();
-                self.input.clear();
-                reset_input(&mut self.runtime.api);
-            }
-            (true, false) => {
-                self.audio.resume_suspended(&self.suspended_audio);
-                self.suspended_audio.clear();
-            }
-            _ => {}
-        }
-        if before != self.is_paused() { self.last_frame = Instant::now(); }
-    }
-    pub fn pause(&mut self, paused: bool) { self.set_pause_state(paused, self.suspended); }
 
     pub fn input(&mut self, event: Input) -> Result<()> {
         let api = &mut self.runtime.api;
@@ -211,14 +187,12 @@ impl Embedded {
                 api.window_surface_width = width.min(i32::MAX as u32) as i32;
                 api.window_surface_height = height.min(i32::MAX as u32) as i32;
                 api.window_focused = focused;
-                if !focused {
+                if !focused || suspended {
                     self.input.clear();
                     reset_input(api);
                 }
-                self.set_pause_state(self.paused, suspended);
                 return Ok(());
             }
-            _ if self.paused || self.suspended => return Ok(()),
             Input::PointerMove { x, y } => RuntimeInputEvent::MouseMove { x, y },
             Input::PointerButton { button: 1, pressed, x, y } => {
                 if api.handle_user_modeless_pointer(x, y, pressed) { return Ok(()); }
@@ -259,7 +233,6 @@ impl Embedded {
         let now = Instant::now();
         let elapsed = now.saturating_duration_since(self.last_frame).as_millis().min(u64::MAX as u128) as u64;
         self.last_frame = now;
-        if self.is_paused() { return Ok(None); }
         let elapsed_ms = if self.runtime.api.engine_clock_frozen { 0 } else { elapsed };
         let report = runtime_frontend::drive_runtime_frame(&mut self.runtime, &mut self.input, &mut None,
             RuntimeFramePacing, elapsed_ms, elapsed, Some(&mut self.audio), "embedded");
