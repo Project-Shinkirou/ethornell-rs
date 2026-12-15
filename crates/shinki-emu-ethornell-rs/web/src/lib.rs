@@ -13,7 +13,7 @@ const PUMP: &[u8] = b"shinki.emu.cooperative_pump";
 #[repr(C)]
 struct PumpV1 {
     header: Header,
-    advance: unsafe extern "C" fn(Session, u64, *mut Error) -> Status,
+    advance: unsafe extern "C" fn(Session, u64, *mut FrameIdentity, *mut Error) -> Status,
 }
 static PUMP_API: PumpV1 = PumpV1 {
     header: Header {
@@ -31,6 +31,7 @@ struct Mount {
     hidpi: bool,
 }
 struct Running {
+    pointer: (f32, f32),
     engine: WebEngine,
     id: FrameIdentity,
     size: Extent,
@@ -147,6 +148,9 @@ unsafe extern "C" fn open(
     if req.is_null() || !req.is_aligned() || out.is_null() || !out.is_aligned() {
         return INVALID_ARGUMENT;
     }
+    if RUN.with_borrow(Option::is_some) {
+        return INVALID_STATE;
+    }
     let req = unsafe { &*req };
     if !req.header.accepts::<OpenRequest>()
         || req.session_epoch == 0
@@ -174,6 +178,7 @@ unsafe extern "C" fn open(
         Err(e) => return result(Err(e), err),
     };
     let mut run = Box::new(Running {
+        pointer: (0., 0.),
         engine,
         size,
         id: FrameIdentity {
@@ -197,9 +202,19 @@ unsafe extern "C" fn open(
     }
     OK
 }
-unsafe extern "C" fn advance(s: Session, ns: u64, err: *mut Error) -> Status {
+unsafe extern "C" fn advance(
+    s: Session,
+    ns: u64,
+    displayed: *mut FrameIdentity,
+    err: *mut Error,
+) -> Status {
+    if displayed.is_null() || !displayed.is_aligned() {
+        return INVALID_ARGUMENT;
+    }
+
     result(
         with_session(s, |r| {
+            unsafe { displayed.write(r.id) }
             if r.status != SESSION_RUNNING {
                 return Ok(());
             }
@@ -213,6 +228,7 @@ unsafe extern "C" fn advance(s: Session, ns: u64, err: *mut Error) -> Status {
             r.engine.step(ns as f64 / 1e6)?;
             r.time = ns;
             r.id.generation += 1;
+            unsafe { displayed.write(r.id) }
             Ok(())
         }),
         err,
@@ -268,7 +284,15 @@ unsafe extern "C" fn input(
                     INPUT_POINTER_CANCEL => (7, 0, 0.),
                     _ => return Err("invalid event".into()),
                 };
-                r.engine.input(kind, e.x as f32, e.y as f32, code, value)?
+                if matches!(e.kind, INPUT_POINTER_MOVE | INPUT_POINTER_BUTTON) {
+                    r.pointer = (e.x as f32, e.y as f32);
+                }
+                let (x, y) = if e.kind == INPUT_WHEEL {
+                    r.pointer
+                } else {
+                    (e.x as f32, e.y as f32)
+                };
+                r.engine.input(kind, x, y, code, value)?
             }
             Ok(())
         }),

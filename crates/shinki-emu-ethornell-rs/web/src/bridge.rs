@@ -47,6 +47,7 @@ pub struct CoreKitSession {
 impl CoreKitSession {
     #[wasm_bindgen(constructor)]
     pub fn new(
+        query: js_sys::Function,
         files: js_sys::Array,
         saves: js_sys::Array,
         font: Vec<u8>,
@@ -59,12 +60,22 @@ impl CoreKitSession {
         if RUN.with_borrow(Option::is_some) {
             return Err("session already active".into());
         }
-        let mut raw = ptr::null();
-        let query: Query = shinki_emu_query;
+        // The Worker resolves the export from the downloaded module. Never
+        // dereference an untrusted offset returned by a JavaScript callback.
+        let mut raw: *const CoreApi = ptr::null();
+        let slot = ptr::from_mut(&mut raw) as usize;
+        let status = query.call2(
+            &JsValue::UNDEFINED,
+            &ABI_VERSION.into(),
+            &(slot as u32).into(),
+        )?;
+        if status.as_f64() != Some(OK as f64) || !ptr::eq(raw, &API) {
+            return Err("CoreKit ABI query failed".into());
+        }
+
         // SAFETY: the table and descriptors are static in this instance. All
         // borrowed buffers live until the corresponding synchronous call returns.
         unsafe {
-            check(query(ABI_VERSION, &mut raw))?;
             if raw.is_null() || !raw.is_aligned() || !(*raw).header.accepts::<CoreApi>() {
                 return Err("invalid CoreKit table".into());
             }
@@ -145,7 +156,7 @@ impl CoreKitSession {
         let mut out = MaybeUninit::uninit();
         unsafe {
             checked(
-                (self.pump.advance)(self.session, (now * 1e6) as u64, &mut err),
+                (self.pump.advance)(self.session, (now * 1e6) as u64, &mut self.shown, &mut err),
                 err,
             )?;
             let mut err = Error::default();
@@ -155,9 +166,8 @@ impl CoreKitSession {
             )?;
             let state = out.assume_init();
             state.validate().map_err(|_| "invalid session state")?;
-            if state.state == SESSION_RUNNING {
-                self.shown.output_epoch = state.output_epoch;
-                self.shown.generation += 1;
+            if state.output_epoch != self.shown.output_epoch {
+                return Err("stale pump output".into());
             }
         }
         Ok(())
