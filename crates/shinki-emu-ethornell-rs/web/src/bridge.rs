@@ -7,7 +7,7 @@ fn check(status: Status) -> Result<(), JsValue> {
     if status == OK {
         Ok(())
     } else {
-        Err(format!("CoreKit v3 status {status}").into())
+        Err(format!("CoreKit v4 status {status}").into())
     }
 }
 fn checked(status: Status, e: Error) -> Result<(), JsValue> {
@@ -38,7 +38,8 @@ fn window(width: u32, height: u32) -> WindowState {
 #[wasm_bindgen]
 pub struct CoreKitSession {
     api: CoreApi,
-    pump: &'static PumpV1,
+    pump: CooperativePumpV1,
+    pause_api: SessionPauseV1,
     session: Session,
     shown: FrameIdentity,
     size: WindowState,
@@ -98,15 +99,24 @@ impl CoreKitSession {
             {
                 return Err("wrong producer".into());
             }
+            let pump = api
+                .cooperative_pump()
+                .map_err(|_| "invalid pump")?
+                .ok_or("missing pump")?;
             let mut ext = ptr::null();
-            check(api.extension.unwrap()(Bytes::new(PUMP), 1, &mut ext))?;
-            let ext = ext.cast::<PumpV1>();
-            if ext.is_null()
-                || !ext.is_aligned()
-                || (*ext).header.version != 1
-                || (*ext).header.size < size_of::<PumpV1>() as u32
+            check(api.extension.unwrap()(
+                Bytes::new(SESSION_PAUSE_EXTENSION),
+                SESSION_PAUSE_VERSION,
+                &mut ext,
+            ))?;
+            let pause = ext.cast::<SessionPauseV1>();
+            if pause.is_null()
+                || !pause.is_aligned()
+                || (*pause).header.version != SESSION_PAUSE_VERSION
+                || (*pause).header.size < SessionPauseV1::HEADER.size
+                || (*pause).set_paused.is_none()
             {
-                return Err("invalid pump".into());
+                return Err("invalid pause table".into());
             }
             MOUNT.set(Some(Mount {
                 files,
@@ -124,6 +134,8 @@ impl CoreKitSession {
             host.cancellation.is_cancelled = Some(cancelled);
             let size = window(width, height);
             let req = OpenRequest {
+                services: ptr::null(),
+                service_count: 0,
                 header: Header::of::<OpenRequest>(),
                 game_path: path,
                 session_epoch: 1,
@@ -140,7 +152,8 @@ impl CoreKitSession {
             opened.surface.validate().map_err(|_| "invalid surface")?;
             Ok(Self {
                 api,
-                pump: &*ext,
+                pump,
+                pause_api: *pause,
                 session: opened.session,
                 shown: FrameIdentity {
                     session_epoch: 1,
@@ -156,7 +169,12 @@ impl CoreKitSession {
         let mut out = MaybeUninit::uninit();
         unsafe {
             checked(
-                (self.pump.advance)(self.session, (now * 1e6) as u64, &mut self.shown, &mut err),
+                (self.pump.advance.unwrap())(
+                    self.session,
+                    (now * 1e6) as u64,
+                    &mut self.shown,
+                    &mut err,
+                ),
                 err,
             )?;
             let mut err = Error::default();
@@ -237,11 +255,13 @@ impl CoreKitSession {
         Ok(())
     }
     pub fn pause(&self, mask: u32) -> Result<(), JsValue> {
-        self.command(if mask == 0 {
-            CONTROL_RESUME
-        } else {
-            CONTROL_PAUSE
-        })
+        let mut err = Error::default();
+        checked(
+            unsafe {
+                self.pause_api.set_paused.unwrap()(self.session, u32::from(mask != 0), &mut err)
+            },
+            err,
+        )
     }
     #[wasm_bindgen(js_name=requestClose)]
     pub fn request_close(&self) -> Result<(), JsValue> {

@@ -1530,8 +1530,8 @@ mod session_lifecycle_tests {
         let event: InputEvent = unsafe { std::mem::zeroed() };
         let mut error: Error = unsafe { std::mem::zeroed() };
         assert_eq!(unsafe { input(session, &event, 1, &mut error) }, OK);
-        assert_eq!(unsafe { control(session, CONTROL_PAUSE, &mut error) }, UNSUPPORTED);
-        assert_eq!(unsafe { control(session, CONTROL_RESUME, &mut error) }, UNSUPPORTED);
+        assert_eq!(unsafe { control(session, CONTROL_RETRY, &mut error) }, UNSUPPORTED);
+        assert_eq!(unsafe { control(session, CONTROL_CORE_BASE, &mut error) }, UNSUPPORTED);
         assert_eq!(unsafe { close(session, &mut error) }, OK);
     }
 
@@ -1542,7 +1542,7 @@ mod session_lifecycle_tests {
         let mut error: Error = unsafe { std::mem::zeroed() };
         assert_eq!(unsafe { input(session, &event, 1, &mut error) }, INVALID_STATE);
         assert_eq!(
-            unsafe { control(session, CONTROL_PAUSE, &mut error) },
+            unsafe { control(session, CONTROL_RETRY, &mut error) },
             INVALID_STATE
         );
         assert_eq!(unsafe { close(session, &mut error) }, OK);

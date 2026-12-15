@@ -1,4 +1,4 @@
-//! CoreKit v3 producer. All ordinary calls run in a single dedicated Worker.
+//! CoreKit v4 producer. All ordinary calls run in a single dedicated Worker.
 //! Renderer attachment and File objects are local to the WASM instance.
 #![cfg(target_arch = "wasm32")]
 #![deny(unsafe_op_in_unsafe_fn)]
@@ -9,18 +9,13 @@ use wasm_bindgen::prelude::*;
 
 mod bridge;
 
-const PUMP: &[u8] = b"shinki.emu.cooperative_pump";
-#[repr(C)]
-struct PumpV1 {
-    header: Header,
-    advance: unsafe extern "C" fn(Session, u64, *mut FrameIdentity, *mut Error) -> Status,
-}
-static PUMP_API: PumpV1 = PumpV1 {
-    header: Header {
-        size: size_of::<PumpV1>() as u32,
-        version: 1,
-    },
-    advance,
+static PUMP_API: CooperativePumpV1 = CooperativePumpV1 {
+    header: CooperativePumpV1::HEADER,
+    advance: Some(advance),
+};
+static PAUSE_API: SessionPauseV1 = SessionPauseV1 {
+    header: SessionPauseV1::HEADER,
+    set_paused: Some(set_paused),
 };
 struct Mount {
     files: js_sys::Array,
@@ -100,7 +95,7 @@ unsafe extern "C" fn describe(out: *mut Descriptor, _: *mut Error) -> Status {
             family_id: Bytes::from_static(b"ethornell"),
             plugin_id: Bytes::from_static(b"ethornell-rs"),
             version: Bytes::from_static(b"0.1.0"),
-            capabilities: CAP_CPU_SURFACE,
+            capabilities: CAP_CPU_SURFACE | CAP_DIRECT_SURFACE,
             formats: &FORMAT,
             format_count: 1,
             configuration: ptr::null(),
@@ -299,25 +294,28 @@ unsafe extern "C" fn input(
         err,
     )
 }
-unsafe extern "C" fn control(s: Session, cmd: u32, err: *mut Error) -> Status {
+unsafe extern "C" fn set_paused(s: Session, paused: u32, err: *mut Error) -> Status {
+    if paused > 1 {
+        return INVALID_ARGUMENT;
+    }
     result(
         with_session(s, |r| {
-            match cmd {
-                CONTROL_PAUSE => {
-                    r.engine.pause(1)?;
-                    r.status = SESSION_PAUSED
-                }
-                CONTROL_RESUME => {
-                    r.engine.pause(0)?;
-                    r.status = SESSION_RUNNING
-                }
-                CONTROL_CORE_BASE => r.engine.request_close()?,
-                _ => return Err("unsupported control".into()),
-            }
+            r.engine.pause(paused)?;
+            r.status = if paused == 1 {
+                SESSION_PAUSED
+            } else {
+                SESSION_RUNNING
+            };
             Ok(())
         }),
         err,
     )
+}
+unsafe extern "C" fn control(s: Session, cmd: u32, err: *mut Error) -> Status {
+    if cmd != CONTROL_CORE_BASE {
+        return UNSUPPORTED;
+    }
+    result(with_session(s, |r| r.engine.request_close()), err)
 }
 unsafe extern "C" fn state(s: Session, out: *mut SessionState, err: *mut Error) -> Status {
     if out.is_null() || !out.is_aligned() {
@@ -416,10 +414,15 @@ unsafe extern "C" fn extension(name: Bytes, version: u32, out: *mut *const c_voi
         return INVALID_ARGUMENT;
     }
     unsafe { *out = ptr::null() }
-    if version != 1 || unsafe { name.as_slice(128) } != Ok(PUMP) {
+    if version != 1 {
         return UNSUPPORTED;
     }
-    unsafe { *out = ptr::from_ref(&PUMP_API).cast() }
+    let table = match unsafe { name.as_slice(128) } {
+        Ok(COOPERATIVE_PUMP_EXTENSION) => ptr::from_ref(&PUMP_API).cast(),
+        Ok(SESSION_PAUSE_EXTENSION) => ptr::from_ref(&PAUSE_API).cast(),
+        _ => return UNSUPPORTED,
+    };
+    unsafe { *out = table }
     OK
 }
 static API: CoreApi = CoreApi {

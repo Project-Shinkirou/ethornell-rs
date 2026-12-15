@@ -1,0 +1,11 @@
+{
+  "plugin_id":"ethornell-rs",
+  "family_id":"ethornell",
+  "display_name":"Ethornell / BGI",
+  "version":"0.1.0-web.4",
+  "crate":"shinki-emu-ethornell-web",
+  "license":"MPL-2.0",
+  "licenses":["LICENSE-MPL-2.0","MODIFICATIONS.md"],
+  "userFiles":["BGI.gdb","UserData/"],
+  "settings":[{"id":"gbk","label":"GBK","type":"bool"},{"id":"silent","label":"Silent","type":"bool"}]
+}

@@ -100,3 +100,7 @@ The adapter and its first-party engine library dependencies inherit the
 upstream root `[workspace.package]` license declaration, `MPL-2.0`. The fork
 ships the [canonical license text](LICENSE-MPL-2.0), which upstream does not
 include. This does not change the [separate MPEG-1/2 decoder terms](crates/na_mpeg2_decoder/NOTICE.md).
+
+## Experimental CoreKit v4
+
+The Shinki adapter adds a browser target under crates/shinki-emu-ethornell-rs/web. It delegates engine execution to upstream ethornell-web, uses the cooperative pump, explicit pause and CPU leases, and ships its own browser binding. The original VM and native save format are unchanged.
