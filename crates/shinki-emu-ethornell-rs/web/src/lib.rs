@@ -1,0 +1,428 @@
+//! CoreKit v3 producer. All ordinary calls run in a single dedicated Worker.
+//! Renderer attachment and File objects are local to the WASM instance.
+#![cfg(target_arch = "wasm32")]
+#![deny(unsafe_op_in_unsafe_fn)]
+use ethornell_web::WebEngine;
+use shinki_emu_abi::*;
+use std::{cell::RefCell, ffi::c_void, ptr};
+use wasm_bindgen::prelude::*;
+
+mod bridge;
+
+const PUMP: &[u8] = b"shinki.emu.cooperative_pump";
+#[repr(C)]
+struct PumpV1 {
+    header: Header,
+    advance: unsafe extern "C" fn(Session, u64, *mut Error) -> Status,
+}
+static PUMP_API: PumpV1 = PumpV1 {
+    header: Header {
+        size: size_of::<PumpV1>() as u32,
+        version: 1,
+    },
+    advance,
+};
+struct Mount {
+    files: js_sys::Array,
+    saves: js_sys::Array,
+    font: Vec<u8>,
+    gbk: bool,
+    silent: bool,
+    hidpi: bool,
+}
+struct Running {
+    engine: WebEngine,
+    id: FrameIdentity,
+    size: Extent,
+    status: u32,
+    time: u64,
+    cancellation: CancellationService,
+}
+thread_local! {
+    static MOUNT:RefCell<Option<Mount>>=const{RefCell::new(None)};
+    static RUN:RefCell<Option<Box<Running>>>=const{RefCell::new(None)};
+}
+fn with_session(
+    s: Session,
+    f: impl FnOnce(&mut Running) -> Result<(), JsValue>,
+) -> Result<(), JsValue> {
+    RUN.with_borrow_mut(|slot| {
+        let r = slot.as_deref_mut().ok_or("closed session")?;
+        if !ptr::eq(ptr::from_ref(r).cast::<c_void>(), s) {
+            return Err("stale session".into());
+        }
+        f(r)
+    })
+}
+fn result(value: Result<(), JsValue>, err: *mut Error) -> Status {
+    match value {
+        Ok(()) => OK,
+        Err(e) => {
+            if !err.is_null() {
+                unsafe {
+                    (*err).set(
+                        "ethornell.web",
+                        &e.as_string().unwrap_or_else(|| format!("{e:?}")),
+                    )
+                }
+            }
+            CORE_ERROR
+        }
+    }
+}
+fn surface(size: Extent) -> SurfaceInfo {
+    SurfaceInfo {
+        kind: SURFACE_CPU,
+        pixel_format: PIXEL_RGBA8,
+        color: COLOR_SRGB,
+        alpha: ALPHA_OPAQUE,
+        rows: ROWS_TOP_DOWN,
+        logical: size,
+        raster: size,
+        stride: u64::from(size.width) * 4,
+    }
+}
+unsafe extern "C" fn initialize(d: *const Diagnostics, _: *mut Error) -> Status {
+    if d.is_null() || !d.is_aligned() || !unsafe { (*d).header.accepts::<Diagnostics>() } {
+        return INVALID_ARGUMENT;
+    }
+    OK
+}
+unsafe extern "C" fn describe(out: *mut Descriptor, _: *mut Error) -> Status {
+    if out.is_null() || !out.is_aligned() {
+        return INVALID_ARGUMENT;
+    }
+    const FORMAT: Bytes = Bytes::from_static(b"bgi-bp-arc");
+    unsafe {
+        out.write(Descriptor {
+            header: Header::of::<Descriptor>(),
+            family_id: Bytes::from_static(b"ethornell"),
+            plugin_id: Bytes::from_static(b"ethornell-rs"),
+            version: Bytes::from_static(b"0.1.0"),
+            capabilities: CAP_CPU_SURFACE,
+            formats: &FORMAT,
+            format_count: 1,
+            configuration: ptr::null(),
+            configuration_count: 0,
+            display_name: Bytes::from_static(b"ethornell-rs"),
+            family_name: Bytes::from_static(b"Ethornell / BGI"),
+            render: RenderExtentSupport::default(),
+        })
+    };
+    OK
+}
+unsafe extern "C" fn probe(path: Bytes, out: *mut ProbeResult, _: *mut Error) -> Status {
+    if out.is_null() || !out.is_aligned() {
+        return INVALID_ARGUMENT;
+    }
+    if unsafe { path.text(32768) } != Ok("/game")
+        || !MOUNT.with_borrow(|m| {
+            m.as_ref().is_some_and(|m| {
+                m.files.iter().any(|v| {
+                    js_sys::Array::from(&v)
+                        .get(0)
+                        .as_string()
+                        .is_some_and(|v| v.eq_ignore_ascii_case("system.arc"))
+                })
+            })
+        })
+    {
+        return NO_MATCH;
+    }
+    unsafe {
+        out.write(ProbeResult {
+            game_id: Bytes::from_static(b"ethornell-bgi"),
+            format: Bytes::from_static(b"bgi-bp-arc"),
+            confidence_permyriad: 9000,
+            reserved: 0,
+        })
+    }
+    OK
+}
+unsafe extern "C" fn open(
+    req: *const OpenRequest,
+    out: *mut OpenResult,
+    err: *mut Error,
+) -> Status {
+    if req.is_null() || !req.is_aligned() || out.is_null() || !out.is_aligned() {
+        return INVALID_ARGUMENT;
+    }
+    let req = unsafe { &*req };
+    if !req.header.accepts::<OpenRequest>()
+        || req.session_epoch == 0
+        || req.host.cancellation.is_cancelled.is_none()
+        || !req.host.header.accepts::<HostServices>()
+        || unsafe { req.game_path.text(32768) } != Ok("/game")
+    {
+        return INVALID_ARGUMENT;
+    }
+    if req.configuration_count != 0 || req.render_extent != Extent::default() {
+        return UNSUPPORTED;
+    }
+    let size = Extent {
+        width: req.window.drawable_width,
+        height: req.window.drawable_height,
+    };
+    if surface(size).validate().is_err() {
+        return INVALID_ARGUMENT;
+    }
+    let Some(m) = MOUNT.take() else {
+        return INVALID_STATE;
+    };
+    let engine = match WebEngine::new(m.files, m.saves, m.font, m.gbk, m.silent, m.hidpi) {
+        Ok(e) => e,
+        Err(e) => return result(Err(e), err),
+    };
+    let mut run = Box::new(Running {
+        engine,
+        size,
+        id: FrameIdentity {
+            session_epoch: req.session_epoch,
+            output_epoch: 1,
+            generation: 0,
+        },
+        status: SESSION_RUNNING,
+        time: 0,
+        cancellation: req.host.cancellation,
+    });
+    let session = ptr::from_mut(run.as_mut()).cast();
+    RUN.set(Some(run));
+    unsafe {
+        out.write(OpenResult {
+            session,
+            context_epoch: 1,
+            output_epoch: 1,
+            surface: surface(size),
+        })
+    }
+    OK
+}
+unsafe extern "C" fn advance(s: Session, ns: u64, err: *mut Error) -> Status {
+    result(
+        with_session(s, |r| {
+            if r.status != SESSION_RUNNING {
+                return Ok(());
+            }
+            if unsafe {
+                r.cancellation.is_cancelled.unwrap()(r.cancellation.context, r.id.session_epoch)
+            } != 0
+            {
+                r.status = SESSION_FINISHED;
+                return Ok(());
+            }
+            r.engine.step(ns as f64 / 1e6)?;
+            r.time = ns;
+            r.id.generation += 1;
+            Ok(())
+        }),
+        err,
+    )
+}
+unsafe extern "C" fn input(
+    s: Session,
+    events: *const InputEvent,
+    count: usize,
+    err: *mut Error,
+) -> Status {
+    let Ok(events) = (unsafe { borrowed_array(events, count, 256) }) else {
+        return INVALID_ARGUMENT;
+    };
+    result(
+        with_session(s, |r| {
+            for e in events {
+                if matches!(
+                    e.kind,
+                    INPUT_POINTER_MOVE | INPUT_POINTER_BUTTON | INPUT_WHEEL
+                ) && e.displayed != r.id
+                {
+                    return Err("stale frame".into());
+                }
+                let (kind, code, value) = match e.kind {
+                    INPUT_WINDOW => {
+                        let size = Extent {
+                            width: e.window.drawable_width,
+                            height: e.window.drawable_height,
+                        };
+                        if surface(size).validate().is_err() {
+                            return Err("invalid size".into());
+                        }
+                        r.engine.resize(size.width, size.height)?;
+                        r.size = size;
+                        r.id.output_epoch += 1;
+                        r.id.generation = 0;
+                        continue;
+                    }
+                    INPUT_POINTER_MOVE => (1, 0, 0.),
+                    INPUT_POINTER_BUTTON => {
+                        (if e.pressed == 1 { 2 } else { 3 }, e.button as i32, 0.)
+                    }
+                    INPUT_KEY => (
+                        if e.pressed == 1 { 4 } else { 5 },
+                        unsafe { e.logical_key.text(16) }
+                            .ok()
+                            .and_then(|v| v.parse().ok())
+                            .ok_or("invalid virtual key")?,
+                        0.,
+                    ),
+                    INPUT_WHEEL => (6, 0, e.y as f32),
+                    INPUT_POINTER_CANCEL => (7, 0, 0.),
+                    _ => return Err("invalid event".into()),
+                };
+                r.engine.input(kind, e.x as f32, e.y as f32, code, value)?
+            }
+            Ok(())
+        }),
+        err,
+    )
+}
+unsafe extern "C" fn control(s: Session, cmd: u32, err: *mut Error) -> Status {
+    result(
+        with_session(s, |r| {
+            match cmd {
+                CONTROL_PAUSE => {
+                    r.engine.pause(1)?;
+                    r.status = SESSION_PAUSED
+                }
+                CONTROL_RESUME => {
+                    r.engine.pause(0)?;
+                    r.status = SESSION_RUNNING
+                }
+                CONTROL_CORE_BASE => r.engine.request_close()?,
+                _ => return Err("unsupported control".into()),
+            }
+            Ok(())
+        }),
+        err,
+    )
+}
+unsafe extern "C" fn state(s: Session, out: *mut SessionState, err: *mut Error) -> Status {
+    if out.is_null() || !out.is_aligned() {
+        return INVALID_ARGUMENT;
+    }
+    result(
+        with_session(s, |r| {
+            unsafe {
+                out.write(SessionState {
+                    state: r.status,
+                    flags: 0,
+                    context_epoch: 1,
+                    output_epoch: r.id.output_epoch,
+                    error: Error::default(),
+                })
+            }
+            Ok(())
+        }),
+        err,
+    )
+}
+#[wasm_bindgen]
+extern "C" {
+    #[wasm_bindgen(catch,js_name=shinkiReadSurface)]
+    fn read_surface() -> Result<js_sys::Uint8Array, JsValue>;
+}
+unsafe extern "C" fn release(p: *mut c_void) {
+    unsafe { drop(Box::from_raw(p.cast::<Vec<u8>>())) }
+}
+unsafe extern "C" fn frame(
+    s: Session,
+    shown: FrameIdentity,
+    out: *mut FrameSurface,
+    err: *mut Error,
+) -> Status {
+    if out.is_null() || !out.is_aligned() {
+        return INVALID_ARGUMENT;
+    }
+    result(
+        with_session(s, |r| {
+            let info = surface(r.size);
+            let mut cpu = CpuLease {
+                pixels: Bytes::EMPTY,
+                owner: ptr::null_mut(),
+                release: None,
+            };
+            let state = if r.id.generation == 0 {
+                FRAME_PENDING
+            } else if r.id == shown {
+                FRAME_UNCHANGED
+            } else {
+                let pixels = Box::new(read_surface()?.to_vec());
+                if info.cpu_bytes() != Ok(pixels.len()) {
+                    return Err("invalid readback".into());
+                }
+                cpu = CpuLease {
+                    pixels: Bytes::new(&pixels),
+                    owner: Box::into_raw(pixels).cast(),
+                    release: Some(release),
+                };
+                FRAME_READY
+            };
+            unsafe {
+                out.write(FrameSurface {
+                    state,
+                    reserved: 0,
+                    identity: r.id,
+                    timestamp_ns: r.time,
+                    info,
+                    cpu,
+                })
+            }
+            Ok(())
+        }),
+        err,
+    )
+}
+unsafe extern "C" fn cancel(s: Session) {
+    let _ = with_session(s, |r| {
+        r.status = SESSION_FINISHED;
+        Ok(())
+    });
+}
+unsafe extern "C" fn close(s: Session, err: *mut Error) -> Status {
+    if s.is_null() {
+        return INVALID_ARGUMENT;
+    }
+    if with_session(s, |_| Ok(())).is_err() {
+        return INVALID_STATE;
+    }
+    let mut run = RUN.take().unwrap();
+    result(run.engine.detach(), err)
+}
+unsafe extern "C" fn extension(name: Bytes, version: u32, out: *mut *const c_void) -> Status {
+    if out.is_null() || !out.is_aligned() {
+        return INVALID_ARGUMENT;
+    }
+    unsafe { *out = ptr::null() }
+    if version != 1 || unsafe { name.as_slice(128) } != Ok(PUMP) {
+        return UNSUPPORTED;
+    }
+    unsafe { *out = ptr::from_ref(&PUMP_API).cast() }
+    OK
+}
+static API: CoreApi = CoreApi {
+    header: Header::of::<CoreApi>(),
+    initialize: Some(initialize),
+    describe: Some(describe),
+    probe: Some(probe),
+    open: Some(open),
+    input: Some(input),
+    control: Some(control),
+    state: Some(state),
+    frame: Some(frame),
+    cancel: Some(cancel),
+    close: Some(close),
+    extension: Some(extension),
+};
+/// # Safety
+/// The caller provides an aligned writable pointer in the instance's memory.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn shinki_emu_query(version: u32, out: *mut *const CoreApi) -> Status {
+    if out.is_null() || !out.is_aligned() {
+        return INVALID_ARGUMENT;
+    }
+    unsafe { *out = ptr::null() }
+    if version != ABI_VERSION {
+        return UNSUPPORTED;
+    }
+    unsafe { *out = &API }
+    OK
+}
