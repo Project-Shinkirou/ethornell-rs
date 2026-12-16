@@ -35,6 +35,119 @@ fn window(width: u32, height: u32) -> WindowState {
     }
 }
 
+fn initialize_api(query: js_sys::Function) -> Result<CoreApi, JsValue> {
+    // The Worker resolves the export from the downloaded module. Never
+    // dereference an untrusted offset returned by a JavaScript callback.
+    let mut raw: *const CoreApi = ptr::null();
+    let slot = ptr::from_mut(&mut raw) as usize;
+    let status = query.call2(
+        &JsValue::UNDEFINED,
+        &ABI_VERSION.into(),
+        &(slot as u32).into(),
+    )?;
+    if status.as_f64() != Some(OK as f64) || !ptr::eq(raw, &API) {
+        return Err("CoreKit ABI query failed".into());
+    }
+
+    // SAFETY: the table and descriptors are static in this instance. All
+    // borrowed buffers live until the corresponding synchronous call returns.
+    unsafe {
+        if raw.is_null() || !raw.is_aligned() || !(*raw).header.accepts::<CoreApi>() {
+            return Err("invalid CoreKit table".into());
+        }
+        let api = *raw;
+        api.validate().map_err(|_| "invalid CoreApi")?;
+        let mut err = Error::default();
+        let diagnostics = Diagnostics {
+            header: Header::of::<Diagnostics>(),
+            context: ptr::null_mut(),
+            emit: Some(emit),
+            flush: Some(flush),
+        };
+        check(api.initialize.unwrap()(&diagnostics, &mut err))?;
+        let mut desc = MaybeUninit::uninit();
+        check(api.describe.unwrap()(desc.as_mut_ptr(), &mut err))?;
+        let desc = desc.assume_init();
+        desc.validate().map_err(|_| "invalid descriptor")?;
+        if desc.plugin_id.text(128) != Ok("ethornell-rs")
+            || desc.family_id.text(128) != Ok("ethornell")
+        {
+            return Err("wrong producer".into());
+        }
+        Ok(api)
+    }
+}
+
+/// One initialized core in the patch worker. No game session is needed.
+#[wasm_bindgen]
+pub struct CoreKitPatch(PatchTransformV1);
+#[wasm_bindgen]
+impl CoreKitPatch {
+    #[wasm_bindgen(constructor)]
+    pub fn new(query: js_sys::Function) -> Result<Self, JsValue> {
+        if RUN.with_borrow(Option::is_some) {
+            return Err("session already active".into());
+        }
+        let api = initialize_api(query)?;
+        let mut raw = ptr::null();
+        // The validated API and extension are static in this instance.
+        unsafe {
+            check(api.extension.ok_or("missing extension query")?(
+                Bytes::new(PATCH_TRANSFORM_EXTENSION),
+                PATCH_TRANSFORM_VERSION,
+                &mut raw,
+            ))?;
+            let table = raw.cast::<PatchTransformV1>();
+            if !ptr::eq(table, &patch_transform::TABLE)
+                || (*table).header.size < PatchTransformV1::HEADER.size
+                || (*table).header.version != PATCH_TRANSFORM_VERSION
+                || (*table).transform.is_none()
+            {
+                return Err("invalid patch transform".into());
+            }
+            Ok(Self(*table))
+        }
+    }
+    pub fn transform(
+        &self,
+        operation: &str,
+        input: &[u8],
+        parameters: &[u8],
+    ) -> Result<Vec<u8>, JsValue> {
+        if RUN.with_borrow(Option::is_some) {
+            return Err("session already active".into());
+        }
+        let mut output = Vec::<u8>::new();
+        let mut error = Error::default();
+        // All arguments and the output sink are borrowed for this synchronous call.
+        let status = unsafe {
+            self.0.transform.unwrap()(
+                Bytes::new(operation.as_bytes()),
+                Bytes::new(input),
+                Bytes::new(parameters),
+                ptr::from_mut(&mut output).cast(),
+                Some(write_patch),
+                &mut error,
+            )
+        };
+        checked(status, error)?;
+        Ok(output)
+    }
+}
+unsafe extern "C" fn write_patch(context: *mut c_void, bytes: Bytes) -> Status {
+    const LIMIT: usize = 64 * 1024 * 1024;
+    // SAFETY: transform supplies a live Vec for this call only.
+    let out = unsafe { &mut *context.cast::<Vec<u8>>() };
+    let Ok(data) = (unsafe { bytes.as_slice(LIMIT - out.len()) }) else {
+        return CAPACITY;
+    };
+    if out.try_reserve(data.len()).is_err() {
+        return CAPACITY;
+    }
+    out.extend_from_slice(data);
+    OK
+}
+
 #[wasm_bindgen]
 pub struct CoreKitSession {
     api: CoreApi,
@@ -61,44 +174,9 @@ impl CoreKitSession {
         if RUN.with_borrow(Option::is_some) {
             return Err("session already active".into());
         }
-        // The Worker resolves the export from the downloaded module. Never
-        // dereference an untrusted offset returned by a JavaScript callback.
-        let mut raw: *const CoreApi = ptr::null();
-        let slot = ptr::from_mut(&mut raw) as usize;
-        let status = query.call2(
-            &JsValue::UNDEFINED,
-            &ABI_VERSION.into(),
-            &(slot as u32).into(),
-        )?;
-        if status.as_f64() != Some(OK as f64) || !ptr::eq(raw, &API) {
-            return Err("CoreKit ABI query failed".into());
-        }
-
-        // SAFETY: the table and descriptors are static in this instance. All
-        // borrowed buffers live until the corresponding synchronous call returns.
+        let api = initialize_api(query)?;
+        let mut err = Error::default();
         unsafe {
-            if raw.is_null() || !raw.is_aligned() || !(*raw).header.accepts::<CoreApi>() {
-                return Err("invalid CoreKit table".into());
-            }
-            let api = *raw;
-            api.validate().map_err(|_| "invalid CoreApi")?;
-            let mut err = Error::default();
-            let diagnostics = Diagnostics {
-                header: Header::of::<Diagnostics>(),
-                context: ptr::null_mut(),
-                emit: Some(emit),
-                flush: Some(flush),
-            };
-            check(api.initialize.unwrap()(&diagnostics, &mut err))?;
-            let mut desc = MaybeUninit::uninit();
-            check(api.describe.unwrap()(desc.as_mut_ptr(), &mut err))?;
-            let desc = desc.assume_init();
-            desc.validate().map_err(|_| "invalid descriptor")?;
-            if desc.plugin_id.text(128) != Ok("ethornell-rs")
-                || desc.family_id.text(128) != Ok("ethornell")
-            {
-                return Err("wrong producer".into());
-            }
             let pump = api
                 .cooperative_pump()
                 .map_err(|_| "invalid pump")?

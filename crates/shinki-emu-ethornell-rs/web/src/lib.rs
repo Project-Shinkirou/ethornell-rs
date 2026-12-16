@@ -8,6 +8,25 @@ use std::{cell::RefCell, ffi::c_void, ptr};
 use wasm_bindgen::prelude::*;
 
 mod bridge;
+// Share the native CoreKit extension verbatim. Only its status boundary
+// and the adapter for this instance's linear memory are browser-specific.
+#[path = "../../src/patch_transform.rs"]
+mod patch_transform;
+
+fn failure(status: Status, message: &str) -> (Status, String) {
+    (status, message.into())
+}
+fn boundary(error: *mut Error, action: impl FnOnce() -> Result<(), (Status, String)>) -> Status {
+    match action() {
+        Ok(()) => OK,
+        Err((status, message)) => {
+            if !error.is_null() && error.is_aligned() {
+                unsafe { (*error).set("ethornell.web", &message) }
+            }
+            status
+        }
+    }
+}
 
 static PUMP_API: CooperativePumpV1 = CooperativePumpV1 {
     header: CooperativePumpV1::HEADER,
@@ -419,6 +438,7 @@ unsafe extern "C" fn extension(name: Bytes, version: u32, out: *mut *const c_voi
     }
     let table = match unsafe { name.as_slice(128) } {
         Ok(COOPERATIVE_PUMP_EXTENSION) => ptr::from_ref(&PUMP_API).cast(),
+        Ok(PATCH_TRANSFORM_EXTENSION) => ptr::from_ref(&patch_transform::TABLE).cast(),
         Ok(SESSION_PAUSE_EXTENSION) => ptr::from_ref(&PAUSE_API).cast(),
         _ => return UNSUPPORTED,
     };

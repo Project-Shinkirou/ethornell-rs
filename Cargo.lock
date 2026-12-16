@@ -5749,6 +5749,8 @@ dependencies = [
 name = "shinki-emu-ethornell-web"
 version = "0.1.0"
 dependencies = [
+ "ethornell-archive",
+ "ethornell-script",
  "ethornell-web",
  "js-sys",
  "shinki-emu-abi",

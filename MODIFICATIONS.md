@@ -104,3 +104,8 @@ include. This does not change the [separate MPEG-1/2 decoder terms](crates/na_mp
 ## Experimental CoreKit v4
 
 The Shinki adapter adds a browser target under crates/shinki-emu-ethornell-rs/web. It delegates engine execution to upstream ethornell-web, uses the cooperative pump, explicit pause and CPU leases, and ships its own browser binding. The original VM and native save format are unchanged.
+
+The browser binding also negotiates CoreKit v4's optional patch transform
+extension in an isolated worker. The native adapter's patch_transform.rs is
+compiled unchanged for both targets. The browser descriptor maps patch font
+and encoding settings to the existing upstream browser inputs.
