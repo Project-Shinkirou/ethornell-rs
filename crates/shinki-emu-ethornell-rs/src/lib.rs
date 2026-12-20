@@ -1331,6 +1331,16 @@ unsafe extern "C" fn extension(name: Bytes, version: u32, output: *mut *const c_
     unsafe {
         *output = ptr::null();
     }
+    const STANDARD: shinki_emu_abi::StandardExtensions = shinki_emu_abi::standard_extensions!(
+        Some(initialize),
+        Some(probe),
+        Some(control),
+        Some(frame),
+    );
+    if let Some(table) = STANDARD.resolve(unsafe { name.as_slice(128) }.unwrap_or_default(), version) {
+        unsafe { output.write(table) };
+        return shinki_emu_abi::OK;
+    }
     if version == PATCH_TRANSFORM_VERSION
         && unsafe { name.as_slice(PATCH_TRANSFORM_EXTENSION.len()) }
             == Ok(PATCH_TRANSFORM_EXTENSION)
@@ -1345,22 +1355,17 @@ unsafe extern "C" fn extension(name: Bytes, version: u32, output: *mut *const c_
         unsafe { *output = (&raw const ANDROID_CONTEXT_TABLE).cast() };
         return OK;
     }
-    #[cfg(not(target_os = "android"))]
-    let _ = (name, version);
     UNSUPPORTED
 }
 mod patch_transform;
 
 static API: CoreApi = CoreApi {
     header: Header::of::<CoreApi>(),
-    initialize: Some(initialize),
+    layout: shinki_emu_abi::CORE_LAYOUT,
     describe: Some(describe),
-    probe: Some(probe),
     open: Some(open),
     input: Some(input),
-    control: Some(control),
     state: Some(state),
-    frame: Some(frame),
     cancel: Some(cancel),
     close: Some(close),
     extension: Some(extension),
@@ -1590,7 +1595,7 @@ mod probe_root_tests {
         INITIALIZED.store(true, Ordering::Release);
         let mut output = MaybeUninit::<ProbeResult>::uninit();
         let path = Bytes::new(path.to_str().unwrap().as_bytes());
-        unsafe { API.probe.unwrap()(path, output.as_mut_ptr(), ptr::null_mut()) }
+        unsafe { API.table::<ProbeV1>(PROBE_EXTENSION, ProbeV1::HEADER).unwrap().unwrap().probe.unwrap()(path, output.as_mut_ptr(), ptr::null_mut()) }
     }
 
     #[test]
@@ -1626,5 +1631,58 @@ mod probe_root_tests {
 
         assert_eq!(probe_directory(&root.0), NO_MATCH);
         assert_eq!(probe_directory(&child), OK);
+    }
+}
+
+#[test]
+fn negotiate_native_v4() {
+    use shinki_emu_abi as v4;
+    let mut raw = &raw const API;
+    unsafe {
+        assert_eq!(shinki_emu_query(3, &mut raw), v4::UNSUPPORTED);
+        assert!(raw.is_null());
+        assert_eq!(shinki_emu_query(4, &mut raw), v4::OK);
+        let api = raw.as_ref().unwrap();
+        api.validate().unwrap();
+        assert!(
+            api.table::<v4::DiagnosticsSinkV1>(
+                v4::DIAGNOSTICS_EXTENSION,
+                v4::DiagnosticsSinkV1::HEADER
+            )
+            .unwrap()
+            .unwrap()
+            .initialize
+            .is_some()
+        );
+        assert!(
+            api.table::<v4::ProbeV1>(v4::PROBE_EXTENSION, v4::ProbeV1::HEADER)
+                .unwrap()
+                .unwrap()
+                .probe
+                .is_some()
+        );
+        assert!(
+            api.table::<v4::SessionControlV1>(
+                v4::SESSION_CONTROL_EXTENSION,
+                v4::SessionControlV1::HEADER
+            )
+            .unwrap()
+            .unwrap()
+            .control
+            .is_some()
+        );
+        assert!(
+            api.table::<v4::CpuFrameV1>(v4::CPU_FRAME_EXTENSION, v4::CpuFrameV1::HEADER)
+                .unwrap()
+                .unwrap()
+                .frame
+                .is_some()
+        );
+        let mut table = raw.cast();
+        assert_eq!(
+            api.extension.unwrap()(v4::Bytes::new(v4::CPU_FRAME_EXTENSION), 2, &mut table),
+            v4::UNSUPPORTED
+        );
+        assert!(table.is_null());
     }
 }

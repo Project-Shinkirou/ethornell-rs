@@ -5701,7 +5701,7 @@ dependencies = [
 [[package]]
 name = "shinki-emu-abi"
 version = "0.1.0"
-source = "git+https://github.com/Project-Shinkirou/ShinkiEMU-CoreKit?rev=ed344e07b3e4a29cbaca168a135050327300060a#ed344e07b3e4a29cbaca168a135050327300060a"
+source = "git+https://github.com/Project-Shinkirou/ShinkiEMU-CoreKit?rev=86b061971e5cd4e6a249e9d159ab939128d3d086#86b061971e5cd4e6a249e9d159ab939128d3d086"
 dependencies = [
  "tracing",
  "tracing-log",
@@ -5711,7 +5711,7 @@ dependencies = [
 [[package]]
 name = "shinki-emu-build"
 version = "0.1.0"
-source = "git+https://github.com/Project-Shinkirou/ShinkiEMU-CoreKit?rev=ed344e07b3e4a29cbaca168a135050327300060a#ed344e07b3e4a29cbaca168a135050327300060a"
+source = "git+https://github.com/Project-Shinkirou/ShinkiEMU-CoreKit?rev=86b061971e5cd4e6a249e9d159ab939128d3d086#86b061971e5cd4e6a249e9d159ab939128d3d086"
 dependencies = [
  "anyhow",
  "cc",
