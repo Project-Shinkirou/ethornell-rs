@@ -870,7 +870,7 @@ unsafe extern "C" fn describe(output: *mut Descriptor, error: *mut Error) -> Sta
                 family_id: bytes("ethornell"),
                 plugin_id: bytes("ethornell-rs"),
                 version: bytes("0.1.0"),
-                capabilities: CAP_CPU_SURFACE,
+                behavior: Some(shinki_emu_abi::behaviors!(CAP_CPU_SURFACE => 1)),
                 formats: FORMATS.0.as_ptr(),
                 format_count: FORMATS.0.len(),
                 configuration: SCHEMA.0.as_ptr(),
@@ -959,7 +959,7 @@ unsafe extern "C" fn open(
             ));
         }
         RenderExtentSupport::default()
-            .validate_request(CAP_CPU_SURFACE, request.render_extent)
+            .validate_request(false, request.render_extent)
             .map_err(|s| failure(s, "render extent is not supported"))?;
         if request.host.window.request.is_some() != request.host.window.invalidate.is_some() {
             return Err(failure(
@@ -1324,7 +1324,15 @@ unsafe extern "C" fn close(session: Session, error: *mut Error) -> Status {
         Ok(())
     })
 }
-unsafe extern "C" fn extension(name: Bytes, version: u32, output: *mut *const c_void) -> Status {
+unsafe extern "C" fn extension(
+    name: shinki_emu_abi::Bytes,
+    version: u32,
+    output: *mut *const std::ffi::c_void,
+) -> shinki_emu_abi::Status {
+    unsafe { shinki_emu_abi::extensions_v1(resolve_v1, name, version, output) }
+}
+
+unsafe extern "C" fn resolve_v1(name: Bytes, version: u32, output: *mut *const c_void) -> Status {
     if output.is_null() || !output.is_aligned() {
         return INVALID_ARGUMENT;
     }
@@ -1477,7 +1485,7 @@ mod localization_config_tests {
         assert!(unsafe { validate_config(&SCHEMA.0, &[]) }.is_ok());
         assert_eq!(
             RenderExtentSupport::default().validate_request(
-                descriptor.capabilities,
+                unsafe { descriptor.supports(CAP_RENDER_EXTENT, 1) }.unwrap(),
                 Extent {
                     width: 1280,
                     height: 720
