@@ -5701,6 +5701,11 @@ dependencies = [
 [[package]]
 name = "shinki-emu-abi"
 version = "0.1.0"
+source = "git+https://github.com/Project-Shinkirou/ShinkiEMU-CoreKit?rev=332a2e9ebc301efdc3a667819fbf932cdf5b5083#332a2e9ebc301efdc3a667819fbf932cdf5b5083"
+
+[[package]]
+name = "shinki-emu-abi"
+version = "0.1.0"
 source = "git+https://github.com/Project-Shinkirou/ShinkiEMU-CoreKit?rev=ed344e07b3e4a29cbaca168a135050327300060a#ed344e07b3e4a29cbaca168a135050327300060a"
 dependencies = [
  "tracing",
@@ -5740,9 +5745,21 @@ dependencies = [
  "ndk-context",
  "oboe",
  "serde_json",
- "shinki-emu-abi",
+ "shinki-emu-abi 0.1.0 (git+https://github.com/Project-Shinkirou/ShinkiEMU-CoreKit?rev=ed344e07b3e4a29cbaca168a135050327300060a)",
  "shinki-emu-build",
  "tracing",
+]
+
+[[package]]
+name = "shinki-emu-ethornell-web"
+version = "0.1.0"
+dependencies = [
+ "ethornell-archive",
+ "ethornell-script",
+ "ethornell-web",
+ "js-sys",
+ "shinki-emu-abi 0.1.0 (git+https://github.com/Project-Shinkirou/ShinkiEMU-CoreKit?rev=332a2e9ebc301efdc3a667819fbf932cdf5b5083)",
+ "wasm-bindgen",
 ]
 
 [[package]]
