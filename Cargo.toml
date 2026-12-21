@@ -12,6 +12,7 @@ members = [
   "crates/shinki-emu-ethornell-rs",
   "crates/ethornell-mobile",
   "crates/ethornell-web",
+  "crates/shinki-emu-ethornell-rs/web",
   "crates/ethornell-cli",
   "crates/na_mpeg2_decoder",
   "crates/na_wmv_player",
