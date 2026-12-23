@@ -366,9 +366,6 @@ extern "C" {
     #[wasm_bindgen(catch,js_name=shinkiReadSurface)]
     fn read_surface() -> Result<js_sys::Uint8Array, JsValue>;
 }
-unsafe extern "C" fn release(p: *mut c_void) {
-    unsafe { drop(Box::from_raw(p.cast::<Vec<u8>>())) }
-}
 unsafe extern "C" fn frame(
     s: Session,
     shown: FrameIdentity,
@@ -381,25 +378,17 @@ unsafe extern "C" fn frame(
     result(
         with_session(s, |r| {
             let info = surface(r.size);
-            let mut cpu = CpuLease {
-                pixels: Bytes::EMPTY,
-                owner: ptr::null_mut(),
-                release: None,
-            };
+            let mut cpu = CpuLease::empty();
             let state = if r.id.generation == 0 {
                 FRAME_PENDING
             } else if r.id == shown {
                 FRAME_UNCHANGED
             } else {
-                let pixels = Box::new(read_surface()?.to_vec());
+                let pixels = std::sync::Arc::new(read_surface()?.to_vec());
                 if info.cpu_bytes() != Ok(pixels.len()) {
                     return Err("invalid readback".into());
                 }
-                cpu = CpuLease {
-                    pixels: Bytes::new(&pixels),
-                    owner: Box::into_raw(pixels).cast(),
-                    release: Some(release),
-                };
+                cpu = CpuLease::share(&pixels, Vec::as_slice);
                 FRAME_READY
             };
             unsafe {

@@ -9,7 +9,7 @@ publish = false
 crate-type = ["cdylib"]
 
 [target.'cfg(target_arch="wasm32")'.dependencies]
-shinki-emu-abi = { git = "https://github.com/Project-Shinkirou/ShinkiEMU-CoreKit", rev = "e1de471b7ae6c54a6c1e7fe1b9f1f27cec92d922" }
+shinki-emu-abi = { git = "https://github.com/Project-Shinkirou/ShinkiEMU-CoreKit", rev = "35f7db403eb294afccc65f199e60c99a5656f984" }
 ethornell-web = { path = "../../ethornell-web" }
 ethornell-archive = { path = "../../ethornell-archive" }
 ethornell-script = { path = "../../ethornell-script" }

@@ -967,10 +967,7 @@ unsafe extern "C" fn open(
                 "window service must support cancellation",
             ));
         }
-        if request.window.focused > 1
-            || request.window.suspended > 1
-            || !request.window.scale_factor.is_finite()
-            || request.window.scale_factor <= 0.0
+        if !request.window.scaled_window_valid()
         {
             return Err(failure(INVALID_ARGUMENT, "invalid initial window state"));
         }
@@ -1101,18 +1098,14 @@ unsafe extern "C" fn input(
         }
         let mut batch = Vec::with_capacity(events.len());
         for event in events {
-            if event.pressed > 1
-                || event.repeat > 1
+            if !event.key_flags_valid()
                 || !(event.x as f32).is_finite()
                 || !(event.y as f32).is_finite()
             {
                 return Err(failure(INVALID_ARGUMENT, "invalid input values"));
             }
             if event.kind == INPUT_WINDOW
-                && (event.window.focused > 1
-                    || event.window.suspended > 1
-                    || !event.window.scale_factor.is_finite()
-                    || event.window.scale_factor <= 0.0)
+                && (!event.window.scaled_window_valid())
             {
                 return Err(failure(INVALID_ARGUMENT, "invalid window state"));
             }
@@ -1241,11 +1234,6 @@ unsafe extern "C" fn state(
         Ok(())
     })
 }
-unsafe extern "C" fn release(owner: *mut c_void) {
-    if !owner.is_null() {
-        drop(unsafe { Arc::from_raw(owner.cast::<Published>()) });
-    }
-}
 unsafe extern "C" fn frame(
     session: Session,
     displayed: FrameIdentity,
@@ -1288,9 +1276,7 @@ unsafe extern "C" fn frame(
                 frame.state = FRAME_UNCHANGED;
             } else {
                 frame.state = FRAME_READY;
-                frame.cpu.pixels = Bytes::new(&latest.frame.rgba);
-                frame.cpu.owner = Arc::into_raw(latest.clone()).cast_mut().cast();
-                frame.cpu.release = Some(release);
+                frame.cpu = shinki_emu_abi::CpuLease::share(latest, |f| &f.frame.rgba);
             }
         }
         unsafe {
