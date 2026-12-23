@@ -1,10 +1,10 @@
 {
   "adapter_branch": "shinki",
-  "release_sequence": 12,
+  "release_sequence": 13,
   "upstream_identity": {
     "repo": "https://github.com/xmoezzz/ethornell-rs",
     "ref_kind": "branch",
     "ref_name": "main",
-    "commit": "b1d5f3a0038fdcb272d1b307db9c63a4a76fadfa"
+    "commit": "28c5294b80d554e6c7e6d49f6d16d9994b6bc66d"
   }
 }

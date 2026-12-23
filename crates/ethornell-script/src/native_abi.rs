@@ -24,6 +24,8 @@ pub struct NativeCallAbi {
 pub enum NativeAbiProfile {
     #[default]
     Tayutama,
+    /// Early BGI 1.00 runtime with the WaveMaster sound engine.
+    WaveMaster,
     Amachoco,
     Anipani,
     HoukagoFd,
@@ -66,11 +68,23 @@ impl NativeAbiProfile {
     }
 
     pub fn supports_text_line_height_record(self) -> bool {
-        matches!(self, Self::HaremKingdom | Self::ModernFused)
+        matches!(self, Self::HaremKingdom | Self::Modern | Self::ModernFused)
     }
 
     pub fn supports_graph91_resource_mode(self) -> bool {
-        !matches!(self, Self::Tayutama | Self::LegacyWindowText)
+        !matches!(self, Self::Tayutama | Self::WaveMaster | Self::LegacyWindowText)
+    }
+
+    pub fn supports_charset_font_enumeration(self) -> bool {
+        matches!(self, Self::Anipani | Self::Modern | Self::ModernFused)
+    }
+
+    pub fn supports_window_presentation_calls(self) -> bool {
+        matches!(self, Self::Modern | Self::ModernFused)
+    }
+
+    pub fn supports_incremental_sentence_tables(self) -> bool {
+        matches!(self, Self::Anipani | Self::Modern | Self::ModernFused)
     }
 }
 
@@ -128,6 +142,28 @@ fn scaled_sprite_uses_the_legacy_operand_count() {
 }
 
 pub fn lookup_profile(profile: NativeAbiProfile, group:u8, id:u16)->Option<NativeCallAbi> {
+    if profile == NativeAbiProfile::WaveMaster {
+        let (argc, stack_outputs) = match (group, id) {
+            (0x80, 0x1a) => (2, 1),
+            (0x80, 0x1b | 0x1c) => (1, 1),
+            (0x80, 0x62 | 0x64) => (1, 0),
+            (0x80, 0x70) => (0, 0),
+            (0x80, 0xfc) => (0, 1),
+            (0x90, 0x19) => (10, 1),
+            (0x90, 0x43) => (8, 0),
+            (0x90, 0x44 | 0x56 | 0x8a) | (0xa0, 0x11) => (2, 0),
+            (0x90, 0x8c) => (1, 0),
+            (0x90, 0xb1) => (3, 0),
+            (0x90, 0x55 | 0x87) => (7, 0),
+            _ => return lookup_profile(NativeAbiProfile::Tayutama, group, id),
+        };
+        return Some(NativeCallAbi {
+            argc,
+            stack_outputs,
+            installs_procedure: false,
+            raw_descriptor_bit8: stack_outputs != 0,
+        });
+    }
     if matches!(profile, NativeAbiProfile::LegacyWindowText) && group == 0x90
         && matches!(id, 0x5a | 0x8b)
     {
@@ -141,13 +177,12 @@ pub fn lookup_profile(profile: NativeAbiProfile, group:u8, id:u16)->Option<Nativ
     let (group, id) = canonical_graph_call(profile, group, id);
     if matches!(profile, NativeAbiProfile::Anipani | NativeAbiProfile::ModernFused) {
         let extension = match (group,id) {
-            (0x80,0x03|0x9f|0xec) | (0x81,0xd8) => Some((2,1)),
+            (0x80,0x03|0x9f|0xec) => Some((2,1)),
             (0x80,0xed) | (0x81,0x00|0x27) => Some((1,1)),
             (0x80,0xee) => Some((6,1)),
             (0x81,0x06) if profile==NativeAbiProfile::ModernFused => Some((1,1)),
-            (0x81,0x20|0xda) => Some((3,1)),
+            (0x81,0x20) => Some((3,1)),
             (0x81,0x21) => Some((2,0)),
-            (0xb0,0xc5) => Some((2,1)),
             (0x81,0x48) => Some((4,0)),
             (0xb0,0x2a) => Some((1,1)),
             (0x81,0x80) => Some((5,1)),
@@ -171,6 +206,12 @@ pub fn lookup_profile(profile: NativeAbiProfile, group:u8, id:u16)->Option<Nativ
         (0x92,0x94) if profile.supports_text_line_height_record() => Some((2,1)),
         (0x81,0xb8) if profile == NativeAbiProfile::HaremKingdom => Some((6,1)),
         (0x92,0x95) if profile.supports_window_text_extent() => Some((1,1)),
+        // BGI 1.678 (4D35B0) and 1.680 (4D7260) push the enumeration result.
+        (0xb0,0xc5) if profile.supports_charset_font_enumeration() => Some((2,1)),
+        (0x81,0x66|0x67) if profile.supports_window_presentation_calls() => Some((1,0)),
+        (0x81,0x6c) if profile.supports_window_presentation_calls() => Some((2,1)),
+        (0x81,0xd8) if profile.supports_incremental_sentence_tables() => Some((2,1)),
+        (0x81,0xda) if profile.supports_incremental_sentence_tables() => Some((3,1)),
         // BGI 1.656.3 48BCE0 pops the resource mode and pushes success.
         (0x91,0x09) if profile.supports_graph91_resource_mode() => Some((1,1)),
         (0x91,0x0a) if profile == NativeAbiProfile::HaremKingdom => Some((2,1)),
@@ -208,8 +249,6 @@ pub fn lookup_profile(profile: NativeAbiProfile, group:u8, id:u16)->Option<Nativ
             (0xb0,0x63|0x67) => (2,1,false),
             (0xb0,0x6c) => (6,1,false),
             (0xb0,0x6f) => (5,1,false),
-            (0x81,0x66|0x67) => (1,0,false),
-            (0x81,0x6c) => (2,1,false),
             (0xb0,0xc8) => (2,0,false),
             (0xb0,0xcf) => (0,0,false),
             (0xd0,0xc0|0xc4|0xc7) => (3,1,false),
@@ -590,6 +629,21 @@ mod tests {
             assert_eq!(caret.argc, 3);
             assert_eq!(caret.stack_outputs, usize::from(profile == NativeAbiProfile::ModernFused));
         }
+    }
+
+    #[test]
+    fn modern_profiles_support_text_line_height_record() {
+        for profile in [
+            NativeAbiProfile::Modern,
+            NativeAbiProfile::ModernFused,
+            NativeAbiProfile::HaremKingdom,
+        ] {
+            assert!(profile.supports_text_line_height_record());
+            let abi = lookup_profile(profile, 0x92, 0x94).unwrap();
+            assert_eq!((abi.argc, abi.stack_outputs), (2, 1));
+            assert!(abi.raw_descriptor_bit8);
+        }
+        assert!(!NativeAbiProfile::Tayutama.supports_text_line_height_record());
     }
 
     #[test]

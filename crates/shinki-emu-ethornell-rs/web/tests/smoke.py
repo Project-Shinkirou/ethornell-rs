@@ -15,7 +15,7 @@ from pathlib import Path
 from zipfile import ZipFile
 
 from playwright.sync_api import sync_playwright
-from lifecycle_fixture import lifecycle, probe_only
+from lifecycle_fixture import audible_lifecycle, lifecycle, probe_only
 
 
 def main():
@@ -65,13 +65,14 @@ def main():
         (site / "index.html").write_text("<!doctype html>")
         (site / "probe.arc").write_bytes(probe_only())
         (site / "lifecycle.arc").write_bytes(lifecycle())
+        (site / "tone.arc").write_bytes(audible_lifecycle())
         handler = partial(http.server.SimpleHTTPRequestHandler, directory=tmp)
         with http.server.ThreadingHTTPServer(("127.0.0.1", 0), handler) as server:
             threading.Thread(target=server.serve_forever, daemon=True).start()
             try:
                 with sync_playwright() as pw:
                     browser = pw.chromium.launch(
-                        channel="chrome", args=["--enable-unsafe-swiftshader"]
+                        channel="chrome", args=["--enable-unsafe-swiftshader", "--disable-audio-output"]
                     )
                     page = browser.new_page()
                     origin = f"http://127.0.0.1:{server.server_port}/"

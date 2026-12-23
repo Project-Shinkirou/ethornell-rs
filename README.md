@@ -70,9 +70,23 @@ system_nls = "sjis"
 nls = "utf8"
 ```
 
-Both keys accept `sjis`, `gbk`, and `utf8`. `system_nls` defaults to CP932.
-When `nls` is absent it inherits the system setting. On desktop the
-`--text-encoding` option overrides `ETHORNELL_TEXT_ENCODING` and `nls`.
+- `system_nls` is the default code page for system script strings and archive
+  entry names. It defaults to `sjis` (CP932).
+- `nls` is the code page for the BCS string pool. Use one encoding for the
+  entire pool. When omitted, it uses the detected publisher default if
+  available and otherwise inherits `system_nls`.
+
+Both keys accept `sjis`, `gbk`, `big5`, and `utf8`. On Android and iOS, the launcher's
+GBK preference supplies a per-game fallback when `nls` is omitted. A value in
+`config.toml` takes precedence. See [ADR 0009](src/adr/0009-game-text-encodings.md)
+for details.
+
+When an executable cannot identify the native API set, the engine can use
+BP scripts to select one. After a successful VM startup, the engine saves
+the result as `api-profile-<fingerprint>.toml` in the writable user data
+directory. The filename identifies the analyzed BP scripts and the analysis
+revision. The file contains the selected `api-set` ID. See
+[ADR 0010](src/adr/0010-bp-api-set-detection-cache.md) for platform paths.
 
 When several API sets fit the scripts, you can select a verified one in the
 game's `config.toml`. For Wonderful Everyday Steam build 2269636 discussed in
@@ -100,7 +114,7 @@ This project belongs to `CrySirror` [project](https://github.com/xmoezzz/CrySirr
 
 ## Shinki embedded adaptation
 
-The `shinki` branch integrates [upstream main at b1d5f3a0](https://github.com/xmoezzz/ethornell-rs/tree/b1d5f3a0038fdcb272d1b307db9c63a4a76fadfa).
+The `shinki` branch integrates [upstream main at 28c5294b](https://github.com/xmoezzz/ethornell-rs/tree/28c5294b80d554e6c7e6d49f6d16d9994b6bc66d).
 The `shinki-emu-ethornell-rs` crate uses the host-driven frontend on desktop
 and mobile. It calls the BGI runtime scheduler, reads the upstream CPU
 presenter and leases a copy of each published frame. The core uses the

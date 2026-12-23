@@ -697,6 +697,7 @@ impl RuntimeTraceApi {
                 opacity: 1.0,
                 z,
                 enabled: true,
+                draw_enabled: true,
                 transform_x: 0.0,
                 transform_y: 0.0,
                 transform_z: 0,
@@ -717,6 +718,16 @@ impl RuntimeTraceApi {
         true
     }
 
+    fn graph90_background_secondary(&self, secondary: i32) -> i32 {
+        use ethornell_vm::NativeAbiProfile::WaveMaster;
+
+        match (self.bp_profile, secondary) {
+            (WaveMaster, 0x7fff) => 0x7000,
+            (WaveMaster, 0x7ffe) => 0x7001,
+            _ => secondary,
+        }
+    }
+
     fn graph90_sync_backf_layers(
         &mut self,
         object: i32,
@@ -729,6 +740,7 @@ impl RuntimeTraceApi {
         mask: i32,
         mask_parameter: i32,
     ) -> std::result::Result<(), String> {
+        let secondary = self.graph90_background_secondary(secondary);
         let Some(primary_generation) = self
             .graph_resources
             .get(&primary)
@@ -836,6 +848,7 @@ impl RuntimeTraceApi {
                     opacity: 1.0,
                     z,
                     enabled: true,
+                    draw_enabled: true,
                     transform_x: 0.0,
                     transform_y: 0.0,
                     transform_z: 0,
@@ -870,6 +883,7 @@ impl RuntimeTraceApi {
                     opacity: 1.0,
                     z,
                     enabled: true,
+                    draw_enabled: true,
                     transform_x: 0.0,
                     transform_y: 0.0,
                     transform_z: 0,
@@ -915,6 +929,7 @@ impl RuntimeTraceApi {
                     opacity: 1.0,
                     z,
                     enabled: true,
+                    draw_enabled: true,
                     transform_x: 0.0,
                     transform_y: 0.0,
                     transform_z: 0,
@@ -1438,6 +1453,7 @@ impl RuntimeTraceApi {
                 opacity: 1.0,
                 z,
                 enabled: true,
+                draw_enabled: true,
                 transform_x: 0.0,
                 transform_y: 0.0,
                 transform_z: 0,
@@ -1451,6 +1467,7 @@ impl RuntimeTraceApi {
     }
 
     fn graph90_sync_backb_layers(&mut self, object: i32, primary: i32, secondary: i32) -> bool {
+        let secondary = self.graph90_background_secondary(secondary);
         let Some(primary_generation) = self
             .graph_resources
             .get(&primary)
@@ -1515,6 +1532,7 @@ impl RuntimeTraceApi {
                 opacity: 1.0,
                 z,
                 enabled: true,
+                draw_enabled: true,
                 transform_x: 0.0,
                 transform_y: 0.0,
                 transform_z: 0,
@@ -1542,6 +1560,7 @@ impl RuntimeTraceApi {
                     opacity: 1.0,
                     z,
                     enabled: true,
+                    draw_enabled: true,
                     transform_x: 0.0,
                     transform_y: 0.0,
                     transform_z: 0,
@@ -1661,6 +1680,7 @@ impl RuntimeTraceApi {
                     opacity: 1.0,
                     z,
                     enabled: true,
+                    draw_enabled: true,
                     transform_x: 0.0,
                     transform_y: 0.0,
                     transform_z: 0,
@@ -1839,6 +1859,7 @@ impl RuntimeTraceApi {
                 opacity: 1.0,
                 z,
                 enabled: layer_enabled,
+                draw_enabled: true,
                 transform_x: 0.0,
                 transform_y: 0.0,
                 transform_z: 0,
@@ -3078,7 +3099,12 @@ impl RuntimeTraceApi {
                 ethornell_vm::Value::None
             }
             (0x90, 0x43) => {
-                let args = Self::graph90_source_args(stack, 9);
+                let count = if self.bp_profile == ethornell_vm::NativeAbiProfile::WaveMaster {
+                    8
+                } else {
+                    9
+                };
+                let args = Self::graph90_source_args(stack, count);
                 // sub_47B7C0 checks the alpha (sub_497DB0) before anything else.
                 if let Some(&alpha) = args.get(8)
                     && alpha as u32 > 0x100
@@ -3097,8 +3123,9 @@ impl RuntimeTraceApi {
                     secondary,
                     mask,
                     mask_parameter,
-                    alpha_parameter,
+                    alpha_parameter @ ..,
                 ] = args.as_slice()
+                    && args.len() == count
                 {
                     if let Err(reason) = self.graph90_sync_backf_layers(
                         object,
@@ -3127,7 +3154,9 @@ impl RuntimeTraceApi {
                     // sub_43D750 applies vtable+0x48 only after both resource
                     // configuration stages have succeeded (the range was
                     // checked by sub_497DB0 above).
-                    self.set_graph_object_alpha_recursive_raw(object, *alpha_parameter);
+                    if let [alpha] = alpha_parameter {
+                        self.set_graph_object_alpha_recursive_raw(object, *alpha);
+                    }
                     if let Err(reason) = self.graph90_refresh_backf_primary(object) {
                         return Some(Err(ethornell_vm::VmError::Runtime(format!(
                             "Graph90:43 CDspObjBackF draw state rejected: {reason}"
@@ -3144,8 +3173,8 @@ impl RuntimeTraceApi {
                         .named_properties
                         .insert("target-mask-parameter".to_string(), *mask_parameter);
                     self.trace_graph(format!(
-                        "target graph 90:43 CDspObjBackF object=#{object} primary=#{} secondary=#{} mask=#{} mask_parameter={} alpha={}",
-                        primary, secondary, mask, mask_parameter, alpha_parameter
+                        "target graph 90:43 CDspObjBackF object=#{object} primary=#{} secondary=#{} mask=#{} mask_parameter={} alpha={:?}",
+                        primary, secondary, mask, mask_parameter, alpha_parameter.first()
                     ));
                 }
                 self.graph90_record_call(object, id, &args);
@@ -3725,7 +3754,7 @@ impl RuntimeTraceApi {
                 // sub_47C470: bitmap handles < 0x4000, transition and value
                 // <= 256, priority < 0x10000; sub_462390 then fails on a
                 // missing sprite (255), a missing bitmap (1) and bitmaps of
-                // different sizes (2) -- all script errors.
+                // different sizes (2) in the legacy ABI.
                 if args.len() != 9 {
                     return Some(Err(ethornell_vm::VmError::Runtime(
                         "Graph90:58 expected nine arguments".into(),
@@ -3756,6 +3785,12 @@ impl RuntimeTraceApi {
                     ));
                 }
                 if sizes[0] != sizes[1] {
+                    // BGI 1.678.0 (493150) and 1.680.0 (496100) map the
+                    // size mismatch to status 9. Their BP handlers ignore
+                    // that status and leave the transition unconfigured.
+                    if self.bp_profile == ethornell_vm::NativeAbiProfile::Modern {
+                        return Some(Ok(ethornell_vm::Value::None));
+                    }
                     return fail(format!(
                         "ビットマップ [ {} , {} ] のサイズが一致しません",
                         args[3], args[4]
