@@ -4,6 +4,7 @@
   "display_name":"Ethornell / BGI",
   "version":"0.1.0-web.6",
   "abi_layout":"53484b4900040002",
+  "target":"wasm32-unknown-unknown",
   "crate":"shinki-emu-ethornell-web",
   "license":"MPL-2.0",
   "licenses":["LICENSE-MPL-2.0","MODIFICATIONS.md"],

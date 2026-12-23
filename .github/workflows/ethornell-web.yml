@@ -1,20 +1,14 @@
-name: Ethornell Web preview
+name: Stage Ethornell Web
 
 on:
-  pull_request:
-    branches: [shinki]
-    paths:
-      - '.github/workflows/ethornell-web.yml'
-      - 'Cargo.toml'
-      - 'Cargo.lock'
-      - 'crates/**'
+  workflow_call:
+    inputs:
+      target:
+        required: true
+        type: string
 
 permissions:
   contents: read
-
-concurrency:
-  group: ethornell-web-${{ github.event.pull_request.number }}
-  cancel-in-progress: true
 
 jobs:
   browser:
@@ -23,14 +17,21 @@ jobs:
     steps:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
         with:
-          ref: ${{ github.event.pull_request.head.sha }}
+          ref: ${{ github.sha }}
           persist-credentials: false
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
         with:
           repository: Project-Shinkirou/ShinkiEMU
-          ref: 157adcb975ad283cdad9dca50ca9ae4175cc5390
+          ref: f1953b67870d081395088308353e997ad7f81c06
           path: target/manager
           sparse-checkout: Platforms/Web
+          persist-credentials: false
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          repository: Project-Shinkirou/ShinkiEMU-CoreKit
+          ref: e1de471b7ae6c54a6c1e7fe1b9f1f27cec92d922
+          path: target/CoreKit
+          sparse-checkout: tools/core-ci
           persist-credentials: false
       - name: Build only the Web producer
         run: |
@@ -40,6 +41,8 @@ jobs:
           rustup target add wasm32-unknown-unknown --toolchain stable
           cargo +stable build --locked --release --target wasm32-unknown-unknown -p shinki-emu-ethornell-web
       - name: Generate bindings and test the package in the Manager Worker
+        env:
+          WEB_TARGET: ${{ inputs.target }}
         run: |
           curl -fLsS --retry 3 https://github.com/wasm-bindgen/wasm-bindgen/releases/download/0.2.130/wasm-bindgen-0.2.130-x86_64-unknown-linux-musl.tar.gz -o target/bindgen.tar.gz
           echo '9687f3bb551b9f66f37ed32a40d7913a00f7962db653054e56857bc306c3227f  target/bindgen.tar.gz' | sha256sum -c -
@@ -47,10 +50,10 @@ jobs:
           target/wasm-bindgen target/wasm32-unknown-unknown/release/shinki_emu_ethornell_web.wasm --target web --no-typescript --out-dir target/pkg
           python3 -m venv target/venv
           target/venv/bin/pip install playwright==1.63.0
-          target/venv/bin/python crates/shinki-emu-ethornell-rs/web/tests/smoke.py target/manager target/pkg /usr/share/fonts/truetype/dejavu/DejaVuSans.ttf target/preview-web
+          target/venv/bin/python crates/shinki-emu-ethornell-rs/web/tests/smoke.py target/manager target/pkg /usr/share/fonts/truetype/dejavu/DejaVuSans.ttf target/runner --release-target "$WEB_TARGET"
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
-          name: ethornell-web-${{ github.event.pull_request.head.sha }}
-          path: target/preview-web/v2/ethornell-rs-web.zip
+          name: standalone-ethornell-rs-${{ inputs.target }}
+          path: target/runner/staged
           if-no-files-found: error
           retention-days: 7

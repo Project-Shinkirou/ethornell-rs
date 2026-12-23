@@ -6,6 +6,7 @@ import hashlib
 import http.server
 import json
 import shutil
+import subprocess
 import sys
 import tempfile
 import threading
@@ -23,6 +24,7 @@ def main():
     parser.add_argument("pkg", type=Path, help="wasm-bindgen output")
     parser.add_argument("font", type=Path, help="local test font")
     parser.add_argument("output", type=Path)
+    parser.add_argument("--release-target", help="stage and test the final standalone asset")
     args = parser.parse_args()
     tests = Path(__file__).resolve().parent
     manager = args.manager.resolve() / "Platforms/Web"
@@ -37,6 +39,18 @@ def main():
     archive = args.output / "v2/ethornell-rs-web.zip"
     assert hashlib.sha256(archive.read_bytes()).hexdigest() == entry["sha256"]
     print(archive, entry["sha256"])
+    if args.release_target:
+        repo = tests.parents[3]
+        sys.path.insert(0, str(repo / "target/CoreKit/tools/core-ci"))
+        from stage_web import stage
+
+        staged = args.output / "staged"
+        commit = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=repo, text=True).strip()
+        stage(repo, "https://github.com/Project-Shinkirou/ethornell-rs", commit,
+              "ethornell-rs", args.release_target, archive, staged,
+              attribution=Path(".shinki/release-attribution.json"))
+        archive, = staged.glob("*.zip")
+        print(archive, hashlib.sha256(archive.read_bytes()).hexdigest())
     with tempfile.TemporaryDirectory() as tmp:
         site = Path(tmp)
         with ZipFile(archive) as z:

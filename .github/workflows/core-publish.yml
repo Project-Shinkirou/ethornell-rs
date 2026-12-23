@@ -20,6 +20,8 @@ jobs:
     outputs:
       attribution: ${{ steps.release.outputs.attribution }}
       targets: ${{ steps.release.outputs.targets }}
+      web: ${{ steps.release.outputs.web }}
+      all_targets: ${{ steps.release.outputs.all_targets }}
     steps:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
         with:
@@ -45,6 +47,9 @@ jobs:
             echo "::error::Expected tag 0.1.0-shinki-$sequence for the tracked release identity"
             exit 1
           fi
+          web=$(jq -er '.target | select(. == "wasm32-unknown-unknown")' .shinki/web-target.json)
+          all_targets=$(jq -c --arg web "$web" '. + [$web]' <<< "$CORE_TARGETS")
+          printf 'web=%s\nall_targets=%s\n' "$web" "$all_targets" >> "$GITHUB_OUTPUT"
           printf 'attribution=%s\ntargets=%s\n' "$CORE_ATTRIBUTION" "$CORE_TARGETS" >> "$GITHUB_OUTPUT"
 
   stage:
@@ -65,8 +70,14 @@ jobs:
       attribution: ${{ needs.preflight.outputs.attribution }}
       upload: true
 
+  web:
+    needs: preflight
+    uses: ./.github/workflows/ethornell-web.yml
+    with:
+      target: ${{ needs.preflight.outputs.web }}
+
   publish:
-    needs: [preflight, stage]
+    needs: [preflight, stage, web]
     permissions:
       contents: write
       actions: read
@@ -74,6 +85,6 @@ jobs:
     with:
       corekit-rev: e1de471b7ae6c54a6c1e7fe1b9f1f27cec92d922
       plugin-id: ethornell-rs
-      targets: ${{ needs.preflight.outputs.targets }}
+      targets: ${{ needs.preflight.outputs.all_targets }}
       attribution: ${{ needs.preflight.outputs.attribution }}
       artifact-pattern: standalone-ethornell-rs-*
