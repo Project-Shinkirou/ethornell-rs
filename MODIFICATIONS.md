@@ -1,10 +1,18 @@
 # ShinkiEMU integration
 
-The adapter is based on upstream [28c5294b](https://github.com/xmoezzz/ethornell-rs/tree/28c5294b80d554e6c7e6d49f6d16d9994b6bc66d). The host-driven frontend reuses the original runtime scheduler, CPU presenter, archive reader and audio system. It provides direct-root probing, a bounded frame handoff, host dialogs, cancellation and display configuration. Dropping the embedded frontend calls upstream stop_all before releasing its audio system.
+The adapter is based on upstream [7ec662df](https://github.com/xmoezzz/ethornell-rs/tree/7ec662dfe3c7b134d5021cffb1dd7281e3cc5cf5). The host-driven frontend reuses the original runtime scheduler, CPU presenter, archive reader and audio system. It provides direct-root probing, a bounded frame handoff, host dialogs, cancellation and display configuration. Dropping the embedded frontend calls upstream stop_all before releasing its audio system.
 
 The adapter shares the native root-completion check with HostRuntime. It continues pumping a returned root while child threads remain live. A child interpreter termination uses the upstream scheduler report. Bootstrap replacement remains distinct from game termination.
 
 Compatibility changes for legacy window text, active display modes, scaled sprites, DSC/LZARI and native user files are kept independently of the ABI. The history below records earlier integration stages.
+
+## Consolidated VM
+
+The native adapter enables the VM's shinki-host feature. The browser adapter
+uses the VM's web feature. Both reuse the upstream per-group dispatch tables,
+Legacy163 text and window composition, display initialization and WaveMaster II
+runtime. The integration keeps the embedded window callbacks, original child
+thread completion rules and the 13-operand scaled sprite implementation.
 
 ## Replay record
 

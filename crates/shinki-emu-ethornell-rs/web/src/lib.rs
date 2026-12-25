@@ -2,7 +2,7 @@
 //! Renderer attachment and File objects are local to the WASM instance.
 #![cfg(target_arch = "wasm32")]
 #![deny(unsafe_op_in_unsafe_fn)]
-use ethornell_web::WebEngine;
+use ethornell_vm::web::WebEngine;
 use shinki_emu_abi::*;
 use std::{cell::RefCell, ffi::c_void, ptr};
 use wasm_bindgen::prelude::*;

@@ -15,9 +15,28 @@ impl Vm {
         api: &mut A,
         opcode: NativeOpcode,
     ) -> VmResult<Option<Value>> {
-        if self.native_abi_profile == NativeAbiProfile::WaveMaster && opcode.group == 0x80 {
+        if self.native_abi.system == NativeAbiProfile::WaveMaster2
+            && opcode == (NativeOpcode { group: 0x80, id: 0x1b })
+        {
+            return Ok(Some(Value::Int(api.query_input_event_bits(self.pop_int()?))));
+        }
+        if self.native_abi.system == NativeAbiProfile::WaveMaster && opcode.group == 0x80 {
             // Build 265.5 at 41B1D0, 41B230 and 41B260 respectively.
             let result = match opcode.id {
+                0x11 => {
+                    api.set_input_master_gate(self.pop_int()?);
+                    return Ok(Some(Value::None));
+                }
+                0x12 => {
+                    api.set_input_latched_state(self.pop_int()?);
+                    return Ok(Some(Value::None));
+                }
+                0x13 => {
+                    api.clear_input_records();
+                    return Ok(Some(Value::None));
+                }
+                // 41B0E0 sums the +0x0C accumulators of a descriptor list.
+                0x14 => return self.try_builtin_sys_with_api(api, 0x80, 0x12),
                 0x1a => {
                     let descriptor = self.pop_int()?;
                     let scope = self.pop_int()?;

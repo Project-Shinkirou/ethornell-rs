@@ -1,9 +1,9 @@
 //! Thin C ABI adapter. BGI scheduling, composition, audio and save remain native.
 use shinki_emu_abi::*;
-use ethornell_app::embedded::{
+use ethornell_vm::runtime::embedded::{
     Embedded, FRAME_INTERVAL, Frame, HostWindow, Input, WindowCommand, WindowError, WindowFeedback,
 };
-use ethornell_app::{TextEncoding, localization::DisplayConfiguration};
+use ethornell_vm::runtime::{TextEncoding, localization::DisplayConfiguration};
 use std::{
     cell::RefCell,
     ffi::c_void,
@@ -907,7 +907,7 @@ unsafe extern "C" fn probe(path: Bytes, output: *mut ProbeResult, error: *mut Er
             .path();
         let file = fs::File::open(&archive)
             .map_err(|_| failure(NO_MATCH, "BGI bootstrap archive could not be opened"))?;
-        let manager = ethornell_archive::ResourceManager::from_authorized_files(
+        let manager = ethornell_vm::archive::ResourceManager::from_authorized_files(
             path.to_path_buf(),
             vec![(archive, file)],
         )
@@ -1575,7 +1575,7 @@ mod probe_root_tests {
     }
 
     fn archive_with_entry(name: &[u8; 8]) -> Vec<u8> {
-        let mut archive = ethornell_archive::MAGIC_PACK_FILE_FULL.to_vec();
+        let mut archive = ethornell_vm::archive::MAGIC_PACK_FILE_FULL.to_vec();
         archive.extend_from_slice(&1u32.to_le_bytes());
         let mut record = [0; 0x20];
         record[..8].copy_from_slice(name);

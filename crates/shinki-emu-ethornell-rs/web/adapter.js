@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: MPL-2.0
-// Browser-only binding of upstream ethornell-web to CoreKit host services.
+// Browser-only binding of upstream ethornell_vm::web to CoreKit host services.
 export async function open(module, query, host) {
   const { files, paths, saves, font, settings, canvas, width, height, sampleRate } = host
   globalThis.ethornellReadAt = host.readAt

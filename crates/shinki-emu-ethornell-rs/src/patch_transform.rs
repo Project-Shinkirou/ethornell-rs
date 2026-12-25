@@ -1,6 +1,6 @@
 use super::{boundary, failure};
-use ethornell_archive::{ResourceBudget, dsc_decode_with_limits};
-use ethornell_script::bcs::parse_bcs;
+use ethornell_vm::archive::{ResourceBudget, dsc_decode_with_limits};
+use ethornell_vm::script::bcs::parse_bcs;
 use shinki_emu_abi::*;
 use std::ffi::c_void;
 

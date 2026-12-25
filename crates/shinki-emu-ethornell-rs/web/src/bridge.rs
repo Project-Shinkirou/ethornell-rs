@@ -1,6 +1,6 @@
 //! Instance-local host thunk. CoreKit pointers never cross WASM memories.
 use super::*;
-use ethornell_web::{WebEvent, WebFont, WebRenderer};
+use ethornell_vm::web::{WebEvent, WebFont, WebRenderer};
 use std::mem::MaybeUninit;
 
 fn check(status: Status) -> Result<(), JsValue> {

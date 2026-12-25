@@ -95,11 +95,16 @@ the existing `[game]` table.
 
 ```toml
 [game]
-api-set = "anipani"
+api-set = "wonderful-everyday-steam-2269636"
 ```
 
-The engine checks the setting against the BP scripts. A confirmed executable
-or resource profile takes precedence.
+The old ID `anipani` still works. Several game names can share one API set.
+For example, `Magical Charming!`, `magicha`, `PrismRhythm` and `プリズムリズム`
+select the same verified settings. ASCII case, whitespace, hyphens, underscores
+and exclamation marks are optional. See the [game list](crates/ethornell-vm/src/runtime/known_game.rs)
+for aliases. The engine checks your choice against the BP scripts. A confirmed
+executable or resource profile takes precedence. Renaming the game directory
+does not change detection.
 
 ## Claims
 <p align="center">
@@ -114,7 +119,7 @@ This project belongs to `CrySirror` [project](https://github.com/xmoezzz/CrySirr
 
 ## Shinki embedded adaptation
 
-The `shinki` branch integrates [upstream main at 28c5294b](https://github.com/xmoezzz/ethornell-rs/tree/28c5294b80d554e6c7e6d49f6d16d9994b6bc66d).
+The `shinki` branch integrates [upstream main at 7ec662df](https://github.com/xmoezzz/ethornell-rs/tree/7ec662dfe3c7b134d5021cffb1dd7281e3cc5cf5).
 The `shinki-emu-ethornell-rs` crate uses the host-driven frontend on desktop
 and mobile. It calls the BGI runtime scheduler, reads the upstream CPU
 presenter and leases a copy of each published frame. The core uses the

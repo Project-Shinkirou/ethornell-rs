@@ -16,11 +16,9 @@ default = []
 diagnostic-bridge = ["shinki-emu-abi/diagnostic-bridge"]
 
 [dependencies]
+ethornell-vm = { path = "../ethornell-vm", features = ["shinki-host"] }
 shinki-emu-abi = { git = "https://github.com/Project-Shinkirou/ShinkiEMU-CoreKit", rev = "35f7db403eb294afccc65f199e60c99a5656f984" }
-ethornell-archive = { path = "../ethornell-archive" }
-ethornell-script = { path = "../ethornell-script" }
-tracing.workspace = true
-ethornell-app = { path = "../ethornell-app", default-features = false, features = ["host-driven"] }
+tracing = "0.1"
 
 [target.'cfg(target_os = "android")'.dependencies]
 ndk-context = "0.1.1"
