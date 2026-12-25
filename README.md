@@ -119,7 +119,7 @@ This project belongs to `CrySirror` [project](https://github.com/xmoezzz/CrySirr
 
 ## Shinki embedded adaptation
 
-The `shinki` branch integrates [upstream main at 7ec662df](https://github.com/xmoezzz/ethornell-rs/tree/7ec662dfe3c7b134d5021cffb1dd7281e3cc5cf5).
+The `shinki` branch integrates [upstream main at 25064bcf](https://github.com/xmoezzz/ethornell-rs/tree/25064bcff73bfa740cbbc96c3913ed1d7d10a6bf).
 The `shinki-emu-ethornell-rs` crate uses the host-driven frontend on desktop
 and mobile. It calls the BGI runtime scheduler, reads the upstream CPU
 presenter and leases a copy of each published frame. The core uses the
