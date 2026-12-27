@@ -2,6 +2,26 @@
 //! Their buffers belong to checked BP memory; no host pointer escapes.
 use crate::*;
 
+pub(super) fn wave_master_trig(angle: i32, cosine: bool) -> i32 {
+    const FIXED_ONE: i32 = 65_536;
+    // 417890/4178D0 multiply the 16.16 angle by a constant slightly below
+    // the exact radians conversion. Preserve that bias at half-height
+    // crossings where f64 rounds away the x87 difference before truncation.
+    if angle % FIXED_ONE == 0 {
+        let phase = (angle / FIXED_ONE + if cosine { 90 } else { 0 }).rem_euclid(360);
+        match phase {
+            30 => return 32_768 - i32::from(angle > 0),
+            150 => return 32_768 - i32::from(angle < 0),
+            210 => return -32_768 + i32::from(angle > 0),
+            330 => return -32_768 + i32::from(angle < 0),
+            _ => {}
+        }
+    }
+    let radians = f64::from(angle) * 2.663161090079238e-7;
+    let value = if cosine { radians.cos() } else { radians.sin() };
+    (value * f64::from(FIXED_ONE)) as i32
+}
+
 impl Vm {
     /// FE1B0/BCA40 recognize self-describing compressed inputs before
     /// consulting the caller's byte count. In particular count=0 is valid
@@ -62,9 +82,31 @@ impl Vm {
     ) -> VmResult<Option<Value>> {
         let profile = self.native_abi.for_group(code);
         let variants = self.native_abi.variants;
-        let equivalent = if variants.secondary_offset_92 && (code, id) == (0x92, 0x37) {
+        let equivalent = if variants.bitmap_text_1a && (code, id) == (0x90, 0x1a) {
+            Some((0x92, 0x1c))
+        } else if variants.scale_bitmap_1c && (code, id) == (0x90, 0x1c) {
+            Some((0x91, 0x1c))
+        } else if variants.dual_sprite_56 && (code, id) == (0x90, 0x56) {
+            Some((0x90, 0x58))
+        } else if variants.invert_gray_bitmap_1e && (code, id) == (0x90, 0x1e) {
+            Some((0x92, 0x19))
+        } else if variants.background_control_48 && (code, id) == (0x90, 0x48) {
+            Some((0x90, 0x4c))
+        } else if variants.sprite_bitmap_55 && (code, id) == (0x90, 0x55) {
+            Some((0x90, 0x56))
+        } else if variants.window_font_87 && (code, id) == (0x90, 0x87) {
+            Some((0x91, 0x88))
+        } else if variants.window_spacing_8a && (code, id) == (0x90, 0x8a) {
+            Some((0x91, 0x89))
+        } else if variants.window_clear_8c && (code, id) == (0x90, 0x8c) {
+            Some((0x92, 0x8e))
+        } else if variants.window_bitmap_8d && (code, id) == (0x90, 0x8d) {
+            Some((0x92, 0x8d))
+        } else if variants.secondary_offset_92 && (code, id) == (0x92, 0x37) {
             Some((0x91, 0x36))
-        } else if variants.early_text_layout && (code, id) == (0x91, 0x98) {
+        } else if (variants.early_text_layout || variants.four_arg_text_layout)
+            && (code, id) == (0x91, 0x98)
+        {
             Some((0x91, 0x98))
         } else if variants.early_sprite_scale && code == 0x90 && matches!(id, 0x5a | 0x5b) {
             Some((0x90, 0x59))
@@ -127,9 +169,6 @@ impl Vm {
                 (0x90, 0x87) => Some((0x91, 0x88)),
                 (0x90, 0x8a) => Some((0x91, 0x89)),
                 (0x90, 0x8c) => Some((0x92, 0x8e)),
-                // 419900 -> 408120 composites a bitmap into the window.
-                (0x90, 0x8d) => Some((0x92, 0x8d)),
-                // 419A20 -> 408660 pushes success, cursor X and cursor Y.
                 (0x90, 0x8e) => Some((0x91, 0x8d)),
                 _ => None,
             }
@@ -139,11 +178,21 @@ impl Vm {
         if let Some((group, target)) = equivalent {
             let mut args = self.take_dispatch_call_frame(code, id)?;
             match (code, id) {
+                (0x90, 0x8a) if variants.window_spacing_8a => {
+                    let spacing = args[1].as_i32();
+                    if !(0..=100).contains(&spacing) {
+                        return Err(VmError::Runtime(format!("指定された隙間係数 [ {spacing} ] は無効です")));
+                    }
+                }
                 (0x90, 0x19 | 0x1a | 0x1b) => {
                     // 418640 resolves the string before drawing into the bitmap.
                     args[3] = Value::Str(self.value_as_string_lossy(args[3].clone())?);
                 }
-                (0x91, 0x98) if variants.early_text_layout => {
+                (0x91, 0x98) if variants.early_text_layout || variants.four_arg_text_layout => {
+                    // 40F3D0 has neither the character spacing nor the ruby margin.
+                    if variants.four_arg_text_layout {
+                        args.insert(2, Value::Int(0));
+                    }
                     args[0] = Value::Int((args[0].as_i32() as u32 / 10) as i32);
                     args.insert(4, Value::Int(0));
                 }

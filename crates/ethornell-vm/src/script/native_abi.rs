@@ -23,7 +23,7 @@ pub struct NativeCallAbi {
 pub enum NativeAbiProfile {
     #[default]
     Tayutama,
-    /// Early BGI 1.00 runtime with the WaveMaster sound engine.
+    /// BGI 1.00 build 265.5 with the WaveMaster sound engine.
     WaveMaster,
     /// BGI 1.08 build 297.25, with WaveMaster II and the later BP math opcodes.
     WaveMaster2,
@@ -55,6 +55,31 @@ pub struct InstructionVariants {
     pub early_window: bool,
     pub early_sprite_scale: bool,
     pub early_text_layout: bool,
+    pub cursor_index_62: bool,
+    pub window_title_64: bool,
+    pub launcher_mode_fc: bool,
+    pub background_mask_without_shift: bool,
+    pub background_control_48: bool,
+    pub sprite_bitmap_55: bool,
+    pub window_font_87: bool,
+    pub window_spacing_8a: bool,
+    pub window_mask_8b: bool,
+    pub window_clear_8c: bool,
+    pub window_bitmap_8d: bool,
+    pub bgm_playback_12: bool,
+    pub bgm_ramp_14: bool,
+    pub message_box_ff: bool,
+    pub input_query_1b: bool,
+    pub bitmap_text_1a: bool,
+    pub invert_gray_bitmap_1e: bool,
+    pub cursor_motion_1c: bool,
+    pub scale_bitmap_1c: bool,
+    pub dual_sprite_56: bool,
+    pub four_arg_text_layout: bool,
+    pub snow_count_10: bool,
+    pub snow_bitmap_14: bool,
+    pub snow_style_15: bool,
+    pub control_enables_draw: bool,
     pub status_only_global_load: bool,
     pub append_string: bool,
     pub close_handle_only: bool,
@@ -96,6 +121,31 @@ impl InstructionVariants {
         self.early_window |= other.early_window;
         self.early_sprite_scale |= other.early_sprite_scale;
         self.early_text_layout |= other.early_text_layout;
+        self.cursor_index_62 |= other.cursor_index_62;
+        self.window_title_64 |= other.window_title_64;
+        self.launcher_mode_fc |= other.launcher_mode_fc;
+        self.background_mask_without_shift |= other.background_mask_without_shift;
+        self.background_control_48 |= other.background_control_48;
+        self.sprite_bitmap_55 |= other.sprite_bitmap_55;
+        self.window_font_87 |= other.window_font_87;
+        self.window_spacing_8a |= other.window_spacing_8a;
+        self.window_mask_8b |= other.window_mask_8b;
+        self.window_clear_8c |= other.window_clear_8c;
+        self.window_bitmap_8d |= other.window_bitmap_8d;
+        self.bgm_playback_12 |= other.bgm_playback_12;
+        self.bgm_ramp_14 |= other.bgm_ramp_14;
+        self.message_box_ff |= other.message_box_ff;
+        self.input_query_1b |= other.input_query_1b;
+        self.bitmap_text_1a |= other.bitmap_text_1a;
+        self.invert_gray_bitmap_1e |= other.invert_gray_bitmap_1e;
+        self.cursor_motion_1c |= other.cursor_motion_1c;
+        self.scale_bitmap_1c |= other.scale_bitmap_1c;
+        self.dual_sprite_56 |= other.dual_sprite_56;
+        self.four_arg_text_layout |= other.four_arg_text_layout;
+        self.snow_count_10 |= other.snow_count_10;
+        self.snow_bitmap_14 |= other.snow_bitmap_14;
+        self.snow_style_15 |= other.snow_style_15;
+        self.control_enables_draw |= other.control_enables_draw;
         self.status_only_global_load |= other.status_only_global_load;
         self.append_string |= other.append_string;
         self.close_handle_only |= other.close_handle_only;
@@ -114,16 +164,39 @@ impl InstructionVariants {
         match (group, id) {
             (0x7f, _) if self.bp_7f_buffers => buffer_contract(id),
             (0x7f, 0) if self.bp_7f_sort => Some(NativeCallAbi::direct(5, 1)),
+            (0x80, 0x1c) if self.cursor_motion_1c => Some(NativeCallAbi::direct(6, 0)),
+            (0x90, 0x1c) if self.scale_bitmap_1c => Some(NativeCallAbi::direct(5, 0)),
+            (0x90, 0x56) if self.dual_sprite_56 => Some(NativeCallAbi::direct(9, 0)),
+            (0x91, 0x98) if self.four_arg_text_layout => Some(NativeCallAbi::direct(4, 0)),
+            (0xc0, 0x10) if self.snow_count_10 => Some(NativeCallAbi::direct(4, 0)),
+            (0xc0, 0x14) if self.snow_bitmap_14 => Some(NativeCallAbi::direct(2, 0)),
+            (0xc0, 0x15) if self.snow_style_15 => Some(NativeCallAbi::direct(11, 0)),
+            (0x80, 0x1b) if self.input_query_1b => Some(NativeCallAbi::direct(1, 1)),
+            (0x80, 0x62) if self.cursor_index_62 => Some(NativeCallAbi::direct(1, 0)),
             (0x80, 0x63) if self.early_window => Some(NativeCallAbi::direct(0, 0)),
             (0x80, 0x80) if self.status_only_global_load => Some(NativeCallAbi::direct(0, 1)),
             (0x80, 0xdc) if self.append_string => Some(NativeCallAbi::direct(2, 0)),
+            (0x80, 0xfc) if self.launcher_mode_fc => Some(NativeCallAbi::direct(0, 1)),
+            (0x80, 0xff) if self.message_box_ff => Some(NativeCallAbi::direct(1, 0)),
             (0x81, 0x29) if self.close_handle_only => Some(NativeCallAbi::direct(1, 1)),
             (0x81, 0x3f) if self.program_path => Some(NativeCallAbi::direct(1, 0)),
+            (0x90, 0x1a) if self.bitmap_text_1a => Some(NativeCallAbi::direct(10, 1)),
+            (0x90, 0x1e) if self.invert_gray_bitmap_1e => Some(NativeCallAbi::direct(1, 1)),
+            (0x90, 0x43) if self.background_mask_without_shift => Some(NativeCallAbi::direct(8, 0)),
+            (0x90, 0x48) if self.background_control_48 => Some(NativeCallAbi::direct(2, 0)),
+            (0x90, 0x55) if self.sprite_bitmap_55 => Some(NativeCallAbi::direct(7, 0)),
             (0x90, 0x5a) if self.early_sprite_scale => Some(NativeCallAbi::direct(10, 0)),
             (0x90, 0x5b) if self.early_sprite_scale => Some(NativeCallAbi::direct(5, 0)),
+            (0x90, 0x87) if self.window_font_87 => Some(NativeCallAbi::direct(7, 0)),
+            (0x90, 0x8a) if self.window_spacing_8a => Some(NativeCallAbi::direct(2, 0)),
+            (0x90, 0x8b) if self.window_mask_8b => Some(NativeCallAbi::direct(3, 0)),
+            (0x90, 0x8c) if self.window_clear_8c => Some(NativeCallAbi::direct(1, 0)),
+            (0x90, 0x8d) if self.window_bitmap_8d => Some(NativeCallAbi::direct(6, 0)),
             (0x90, 0xf4) if self.synchronous_movie => Some(NativeCallAbi::direct(4, 1)),
             (0x91, 0x98) if self.early_text_layout => Some(NativeCallAbi::direct(5, 0)),
             (0x92, 0x37) if self.secondary_offset_92 => Some(NativeCallAbi::direct(4, 0)),
+            (0xa0, 0x12) if self.bgm_playback_12 => Some(NativeCallAbi::direct(2, 0)),
+            (0xa0, 0x14) if self.bgm_ramp_14 => Some(NativeCallAbi::direct(3, 0)),
             (0xb0, 0x03) if self.unconditional_window_move => Some(NativeCallAbi::direct(2, 0)),
             (0x80, 0xee) if self.system_ee_result => Some(NativeCallAbi::direct(0, 1)),
             (0x80, 0xef) if self.system_ef_result => Some(NativeCallAbi::direct(1, 1)),
@@ -194,19 +267,41 @@ impl NativeAbi {
         let v = self.variants;
         Some(match (group, id) {
             (0x7f, 0) if self.has_7f_selector() => "SortRecords",
+            (0x80, 0x1c) if v.cursor_motion_1c => "ConfigureCursorMotion",
+            (0x90, 0x1c) if v.scale_bitmap_1c => "GraphScaleBitmap",
+            (0x90, 0x56) if v.dual_sprite_56 => "GraphConfigureSpriteDualBitmap",
+            (0x91, 0x98) if v.four_arg_text_layout => "GraphSetTextLayout",
+            (0xc0, 0x10) if v.snow_count_10 => "SetSnowParticleCount",
+            (0xc0, 0x14) if v.snow_bitmap_14 => "SetSnowParticleBitmap",
+            (0xc0, 0x15) if v.snow_style_15 => "ConfigureSnowParticles",
+            (0x80, 0x1b) if v.input_query_1b => "QueryInputScopeEvents",
             (0x80, 0x31) if v.raw_range_read => "ReadRawFileRange",
+            (0x80, 0x62) if v.cursor_index_62 => "SetCursorIndex",
             (0x80, 0x63) if v.early_window => "MinimizeWindow",
-            (0x80, 0x64) if v.early_window => "SetWindowTitle",
+            (0x80, 0x64) if v.early_window || v.window_title_64 => "SetWindowTitle",
             (0x80, 0x66) if v.early_window => "SetCursorIndex",
             (0x80, 0x80) if v.status_only_global_load => "LoadGlobalUserData",
             (0x80, 0xdc) if v.append_string => "AppendStringToTable",
+            (0x80, 0xfc) if v.launcher_mode_fc => "QueryLauncherMode",
+            (0x80, 0xff) if v.message_box_ff => "MessageBox",
             (0x81, 0x29) if v.close_handle_only => "CloseStreamHandle",
             (0x81, 0x3f) if v.program_path => "GetProgramPath",
+            (0x90, 0x1a) if v.bitmap_text_1a => "GraphDrawBitmapTextMeasure",
+            (0x90, 0x1e) if v.invert_gray_bitmap_1e => "GraphInvertBitmapAlpha",
+            (0x90, 0x48) if v.background_control_48 => "GraphSetBackgroundDrawAndActive",
+            (0x90, 0x55) if v.sprite_bitmap_55 => "GraphConfigureSpriteSingleBitmap",
             (0x90, 0x5a) if v.early_sprite_scale => "GraphSetSpriteScale",
             (0x90, 0x5b) if v.early_sprite_scale => "GraphRescaleSprite",
+            (0x90, 0x87) if v.window_font_87 => "GraphSetWindowFont",
+            (0x90, 0x8a) if v.window_spacing_8a => "GraphSetWindowLineSpacing",
+            (0x90, 0x8b) if v.window_mask_8b => "GraphSetWindowCompositionMask",
+            (0x90, 0x8c) if v.window_clear_8c => "GraphClearWindowText",
+            (0x90, 0x8d) if v.window_bitmap_8d => "GraphDrawWindowBackground",
             (0x90, 0xf4) if v.synchronous_movie => "GraphLoadMovieSync",
             (0x91, 0x98) if v.early_text_layout => "GraphSetEarlyTextLayout",
             (0x92, 0x37) if v.secondary_offset_92 => "GraphSetSecondaryFixedOffset",
+            (0xa0, 0x12) if v.bgm_playback_12 => "SoundControlLoadedBgm",
+            (0xa0, 0x14) if v.bgm_ramp_14 => "SoundRampBgmVolume",
             (0xb0, 0x03) if v.unconditional_window_move => "MoveWindow",
             (0xb0, 0xc4) if v.font_exists => "FontExists",
             _ => return self.for_group(group).call_name_override(group, id),
@@ -219,9 +314,11 @@ impl NativeAbi {
     }
 
     pub fn arg_count(self, group: u8, id: u16) -> Option<usize> {
-        self.lookup(group, id)
-            .map(|call| call.argc)
-            .or_else(|| crate::script::calls::known_call_arg_count(group, id))
+        match self.lookup(group, id) {
+            Some(call) => Some(call.argc),
+            None if self.for_group(group) == NativeAbiProfile::WaveMaster => None,
+            None => crate::script::calls::known_call_arg_count(group, id),
+        }
     }
 }
 
@@ -249,6 +346,9 @@ impl NativeAbiProfile {
 
     /// Names for selectors whose reference-table labels would be misleading.
     pub fn call_name_override(self, group: u8, id: u16) -> Option<&'static str> {
+        if self == Self::WaveMaster {
+            return wave_master_call_name(group, id);
+        }
         if self == Self::WaveMaster2 {
             return Some(match (group, id) {
                 (0x80, 0x1b) => "QueryInputScopeEvents",
@@ -422,43 +522,8 @@ pub fn extension_contract(profile: NativeAbiProfile, group: u8, id: u16) -> Opti
         };
         return Some(NativeCallAbi::direct(contract.0, contract.1));
     }
-    if profile == WaveMaster {
-        let early = match (group, id) {
-            (0x80, 0x11 | 0x12 | 0x59 | 0xf9) => Some((1, 0)),
-            (0x80, 0x13 | 0x98) => Some((0, 0)),
-            (0x80, 0x14) => Some((1, 1)),
-            (0x80, 0x31 | 0x3f) => Some((3, 1)),
-            (0x80, 0x32 | 0xf8) => Some((2, 1)),
-            (0x80, 0x38 | 0x39 | 0x4c | 0xf7) => Some((0, 1)),
-            (0x80, 0x94) => Some((12, 0)),
-            (0x80, 0x9c) => Some((2, 0)),
-            (0x80, 0xf0) => Some((7, 1)),
-            (0x80, 0xf1) => Some((5, 1)),
-            (0x80, 0xf2) => Some((11, 1)),
-            (0x80, 0x1a) => Some((2, 1)),
-            (0x80, 0x1b | 0x1c) => Some((1, 1)),
-            (0x80, 0x4d) => Some((4, 1)),
-            (0x80, 0x62 | 0x64 | 0xff) => Some((1, 0)),
-            (0x80, 0x70) => Some((0, 0)),
-            (0x80, 0xfc) => Some((0, 1)),
-            (0x90, 0x19) => Some((10, 1)),
-            (0x90, 0x1c | 0x76) => Some((2, 0)),
-            (0x90, 0x1f | 0x9a) => Some((1, 0)),
-            (0x90, 0x70) => Some((3, 1)),
-            (0x90, 0x77) => Some((5, 0)),
-            (0xa0, 0x14) => Some((3, 0)),
-            (0x90, 0x43) => Some((8, 0)),
-            (0x90, 0x44 | 0x56 | 0x8a) | (0xa0, 0x11) => Some((2, 0)),
-            (0x90, 0x55 | 0x87) => Some((7, 0)),
-            (0x90, 0x8c) => Some((1, 0)),
-            (0x90, 0x8d) => Some((6, 0)),
-            (0x90, 0x8e) => Some((1, 3)),
-            (0x90, 0xb1) => Some((3, 0)),
-            _ => None,
-        };
-        if let Some((argc, outputs)) = early {
-            return Some(NativeCallAbi::direct(argc, outputs));
-        }
+    if profile == WaveMaster && let Some(call) = lookup_wave_master_265_5(group, id) {
+        return Some(call);
     }
     let (argc, outputs) = match (group, id) {
         (0x7f, _) if profile == ModernFused => return buffer_contract(id),
@@ -522,7 +587,11 @@ pub fn extension_contract(profile: NativeAbiProfile, group: u8, id: u16) -> Opti
 }
 
 pub fn lookup_profile(profile: NativeAbiProfile, group: u8, id: u16) -> Option<NativeCallAbi> {
-    extension_contract(profile, group, id).or_else(|| lookup(group, id))
+    // Explicitly shared extensions remain available in mixed scripts. Never
+    // infer a missing 265.5 entry from the 1.622 reference table.
+    extension_contract(profile, group, id).or_else(|| {
+        if profile == NativeAbiProfile::WaveMaster { None } else { lookup(group, id) }
+    })
 }
 
 fn logic_contract(id: u16) -> Option<NativeCallAbi> {
@@ -572,6 +641,136 @@ fn logic_contract(id: u16) -> Option<NativeCallAbi> {
         _ => return None,
     };
     Some(NativeCallAbi::direct(argc, usize::from(result)))
+}
+
+// The dispatch tables at 436968, 434F94 and 43634C in BGI 1.00 build 265.5.
+// These are the normal immediate stack effects. A native procedure can
+// write additional results after its handler returns.
+fn lookup_wave_master_265_5(group: u8, id: u16) -> Option<NativeCallAbi> {
+    let (argc, stack_outputs, installs_procedure) = match group {
+        0x80 => match id {
+            0x00 | 0x0c | 0x10 | 0x11 | 0x12 | 0x18 | 0x19 | 0x50 | 0x58 | 0x59
+            | 0x62 | 0x64 | 0x68 | 0x6c | 0x74 | 0x90 | 0xf9 | 0xff => (1, 0, false),
+            0x01 | 0x04 | 0x17 | 0x38 | 0x39 | 0x41 | 0x4c | 0x61 | 0x80 | 0x81
+            | 0x91 | 0xf7 | 0xfc => (0, 1, false),
+            0x02 | 0x14 | 0x1b | 0x1c | 0x20 | 0x21 | 0x3e | 0x49 | 0x79 | 0x7b
+            | 0x84 | 0x85 | 0x99 | 0xa0 | 0xb1 | 0xb5 => (1, 1, false),
+            0x08 => (0, 2, false),
+            0x13 | 0x16 | 0x45 | 0x5f | 0x69 | 0x6a | 0x70 | 0x98 => (0, 0, false),
+            0x1a | 0x32 | 0x34 | 0x35 | 0x40 | 0x7a | 0x88 | 0x95 | 0xb0 | 0xb6
+            | 0xf4 | 0xf8 => (2, 1, false),
+            0x30 | 0x31 | 0x3c | 0x3f | 0x89 | 0x8b | 0x9d => (3, 1, false),
+            0x44 | 0xf1 => (5, 1, false),
+            0x48 | 0x6b | 0x78 | 0x9c | 0xa1 => (2, 0, false),
+            0x4d | 0x8a | 0xe0 => (4, 1, false),
+            0x54 => (1, 0, true),
+            0x5a => (0, 1, true),
+            0x5c => (3, 0, true),
+            0x60 | 0x82 | 0x83 | 0xe1 => (3, 0, false),
+            0x94 => (12, 0, false),
+            0xb4 => (2, 0, true),
+            0xf0 => (7, 1, false),
+            0xf2 => (11, 1, false),
+            0xf3 => (8, 1, false),
+            _ => return None,
+        },
+        0x90 => match id {
+            0x00 | 0x01 | 0x02 | 0x04 | 0x08 | 0x09 | 0x0d | 0x1f | 0x40 | 0x51
+            | 0x61 | 0x71 | 0x81 | 0x8c | 0x94 | 0x99 | 0x9a | 0x9c | 0xa5 | 0xd1
+            | 0xde | 0xdf | 0xe1 | 0xfa | 0xfb => (1, 0, false),
+            0x0a | 0x0c | 0x13 | 0x1c | 0x30 | 0x31 | 0x32 | 0x44 | 0x54 | 0x56
+            | 0x64 | 0x74 | 0x76 | 0x84 | 0x8a | 0x95 | 0x96 | 0x98 | 0xa4 | 0xd4
+            | 0xdc | 0xe4 | 0xe9 => (2, 0, false),
+            0x10 | 0x41 | 0x9d | 0xb1 | 0xd5 | 0xd6 | 0xd8 | 0xd9 => (3, 0, false),
+            0x11 | 0x65 | 0x86 | 0xe5 | 0xe8 => (4, 0, false),
+            0x12 | 0xd0 | 0xfd => (1, 1, false),
+            0x17 | 0x80 => (2, 1, false),
+            0x18 | 0x42 | 0x8d | 0xa1 => (6, 0, false),
+            0x19 => (10, 1, false),
+            0x20 | 0x90 => (6, 0, true),
+            0x21 => (9, 0, true),
+            0x43 => (8, 0, false),
+            0x50 | 0x60 | 0xdb | 0xe0 | 0xf2 | 0xfc => (0, 1, false),
+            0x55 | 0x75 | 0x85 | 0x87 => (7, 0, false),
+            0x70 => (3, 1, false),
+            0x77 | 0x88 => (5, 0, false),
+            0x8e => (1, 3, false),
+            0xa0 => (8, 0, true),
+            0xa2 | 0xa3 => (14, 0, true),
+            0xb0 => (7, 0, true),
+            0xd7 => (1, 2, false),
+            0xf0 => (5, 1, false),
+            0xf1 | 0xf8 => (0, 0, false),
+            _ => return None,
+        },
+        0xa0 => match id {
+            0x00 => (0, 1, false),
+            0x08 | 0x09 | 0x11 | 0x18 | 0x19 => (2, 0, false),
+            0x10 | 0x14 | 0x20 => (3, 0, false),
+            0x24 => (3, 1, false),
+            0x25 => (1, 0, false),
+            _ => return None,
+        },
+        _ => return None,
+    };
+    Some(NativeCallAbi {
+        argc,
+        stack_outputs,
+        installs_procedure,
+        raw_descriptor_bit8: stack_outputs != 0 || installs_procedure,
+    })
+}
+
+pub(crate) fn wave_master_call_name(group: u8, id: u16) -> Option<&'static str> {
+    match (group, id) {
+        (0x80, 0x11) => Some("SetInputLatchedState"),
+        (0x80, 0x12) => Some("SetLeftButtonPolling"),
+        (0x80, 0x13) => Some("ClearInputRecords"),
+        (0x80, 0x14) => Some("SumInputDescriptorCounts"),
+        (0x80, 0x1a) => Some("QueryScopedInputEvent"),
+        (0x80, 0x1b) => Some("QueryInputScopeEvents"),
+        (0x80, 0x1c) => Some("QueryKeyHeld"),
+        (0x80, 0x31) => Some("WriteFileBytes"),
+        (0x80, 0x32) => Some("DeleteFile"),
+        (0x80, 0x38) => Some("ReadSettingsBlock"),
+        (0x80, 0x39) => Some("WriteSettingsBlock"),
+        (0x80, 0x3f) => Some("FindGameMedia"),
+        (0x80, 0x45) => Some("EndCurrentThread"),
+        (0x80, 0x4c) => Some("CurrentThreadId"),
+        (0x80, 0x4d) => Some("ProgramInvokeCallback"),
+        (0x80, 0x59) => Some("SetThreadTimer"),
+        (0x80, 0x62) => Some("SetCursorIndex"),
+        (0x80, 0x64) => Some("SetWindowTitle"),
+        (0x80, 0x98) => Some("ClearKeyedStringLists"),
+        (0x80, 0x99) => Some("CountKeyedStrings"),
+        (0x80, 0x9c) => Some("AppendKeyedString"),
+        (0x80, 0x9d) => Some("ReadKeyedString"),
+        (0x80, 0xf1) => Some("ChooseInstallType"),
+        (0x80, 0xf2) => Some("InstallLocalVolumes"),
+        (0x80, 0xf7) => Some("CanCreateShortcut"),
+        (0x80, 0xf8) => Some("ReadInstallPathFile"),
+        (0x80, 0xf9) => Some("GetInstallMarkerDirectory"),
+        (0x80, 0xfc) => Some("QueryLauncherMode"),
+        (0x80, 0xff) => Some("ShowNotice"),
+        (0x90, 0x19) => Some("GraphDrawBitmapText"),
+        (0x90, 0x1c) => Some("GraphCreateGrayscaleBitmap"),
+        (0x90, 0x1f) => Some("GraphSetUnblendColor"),
+        (0x90, 0x44) => Some("GraphSetRendererOptions"),
+        (0x90, 0x55) => Some("GraphConfigureSpriteSingleBitmap"),
+        (0x90, 0x56) => Some("GraphReplaceSpriteBitmap"),
+        (0x90, 0x70) => Some("GraphCreateMap"),
+        (0x90, 0x76) => Some("GraphLoadMapData"),
+        (0x90, 0x77) => Some("GraphSetMapViewport"),
+        (0x90, 0x87) => Some("GraphSetWindowFont"),
+        (0x90, 0x8a) => Some("GraphSetWindowLineSpacing"),
+        (0x90, 0x8c) => Some("GraphClearWindowText"),
+        (0x90, 0x8d) => Some("GraphBlitWindowToBitmap"),
+        (0x90, 0x8e) => Some("GraphQueryWindowTextCursor"),
+        (0x90, 0x9a) => Some("GraphSetCaretAtTextEnd"),
+        (0xa0, 0x11) => Some("SoundControlLoadedBgm"),
+        (0xa0, 0x14) => Some("SoundRampBgmVolume"),
+        _ => None,
+    }
 }
 
 impl NativeCallAbi {
@@ -869,6 +1068,45 @@ mod tests {
     use super::*;
 
     #[test]
+    fn wave_master_265_5_matches_the_audited_tables() {
+        use std::collections::BTreeSet;
+        let ledger = include_str!("../../../../src/adr/wave-master-265-5-abi-audit.csv");
+        let mut registered = BTreeSet::new();
+        for row in ledger.lines().skip(1) {
+            // The free-form notes after the descriptor fields may contain commas.
+            let fields: Vec<_> = row.splitn(10, ',').collect();
+            let (g, id) = fields[0].split_once(':').unwrap();
+            let group = u8::from_str_radix(g, 16).unwrap();
+            let id = u16::from_str_radix(id, 16).unwrap();
+            assert!(registered.insert((group, id)));
+            let call = lookup_wave_master_265_5(group, id).unwrap();
+            let expected = (fields[3].parse().unwrap(), fields[4].parse().unwrap(), !fields[8].is_empty());
+            assert_eq!((call.argc, call.stack_outputs, call.installs_procedure), expected, "{}", fields[0]);
+            assert_eq!(lookup_profile(NativeAbiProfile::WaveMaster, group, id), Some(call));
+        }
+        assert_eq!(registered.len(), 205);
+        for group in [0x80, 0x90, 0xa0] {
+            for id in 0..=255 {
+                assert_eq!(lookup_wave_master_265_5(group, id).is_some(), registered.contains(&(group, id)));
+            }
+        }
+    }
+
+    #[test]
+    fn wave_master_keeps_individual_overrides_and_shared_extensions() {
+        let mut abi = NativeAbi::from(NativeAbiProfile::WaveMaster);
+        assert_eq!(abi.call_name_override(0x80, 0x14), Some("SumInputDescriptorCounts"));
+        assert_eq!(abi.lookup(0x90, 0x1c), Some(NativeCallAbi::direct(2, 0)));
+        assert_eq!(abi.lookup(0x91, 0xfa), Some(NativeCallAbi::direct(0, 1)));
+        assert!(lookup(0x80, 0x05).is_some());
+        assert!(abi.lookup(0x80, 0x05).is_none());
+        assert_eq!(abi.arg_count(0x80, 0x05), None);
+        abi.variants.scale_bitmap_1c = true;
+        assert_eq!(abi.lookup(0x90, 0x1c), Some(NativeCallAbi::direct(5, 0)));
+        assert_eq!(abi.call_name_override(0x90, 0x1c), Some("GraphScaleBitmap"));
+    }
+
+    #[test]
     fn wave_master_ii_preserves_the_297_25_operand_stack() {
         use NativeAbiProfile::*;
         for (group, id, args, outputs) in [
@@ -937,6 +1175,23 @@ mod tests {
         assert_eq!(abi.lookup(0x90, 0x9a), Some(NativeCallAbi::direct(3, 0)));
         assert_eq!(abi.lookup(0x7f, 0x80), Some(NativeCallAbi::direct(2, 1)));
         assert_eq!(abi.lookup(0x80, 0xec), Some(NativeCallAbi::direct(2, 1)));
+    }
+
+    #[test]
+    fn mixed_handler_evidence_stays_local_to_the_game_and_selector() {
+        let original = NativeAbi::from(NativeAbiProfile::Modern);
+        let mut mixed = original;
+        let mut observed = InstructionVariants::default();
+        observed.scale_bitmap_1c = true;
+        observed.snow_bitmap_14 = true;
+        mixed.variants.merge(observed);
+        assert_eq!(mixed.arg_count(0x90, 0x1c), Some(5));
+        assert_eq!(original.arg_count(0x90, 0x1c), Some(10));
+        assert_eq!(mixed.arg_count(0xc0, 0x14), Some(2));
+        for (group, id) in [(0x80, 0x1c), (0x90, 0x56), (0x91, 0x98), (0xc0, 0x10), (0xc0, 0x15)] {
+            assert_eq!(mixed.lookup(group, id), original.lookup(group, id));
+            assert_eq!(mixed.call_name_override(group, id), original.call_name_override(group, id));
+        }
     }
 
     #[test]

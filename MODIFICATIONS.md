@@ -1,6 +1,6 @@
 # ShinkiEMU integration
 
-The adapter is based on upstream [25064bcf](https://github.com/xmoezzz/ethornell-rs/tree/25064bcff73bfa740cbbc96c3913ed1d7d10a6bf). The host-driven frontend reuses the original runtime scheduler, CPU presenter, archive reader and audio system. It provides direct-root probing, a bounded frame handoff, host dialogs, cancellation and display configuration. Dropping the embedded frontend calls upstream stop_all before releasing its audio system.
+The adapter is based on upstream [07138371](https://github.com/xmoezzz/ethornell-rs/tree/07138371512d10b6d66002707d64cd20af51ba20). The host-driven frontend reuses the original runtime scheduler, CPU presenter, archive reader and audio system. It provides direct-root probing, a bounded frame handoff, host dialogs, cancellation and display configuration. Dropping the embedded frontend calls upstream stop_all before releasing its audio system.
 
 The adapter shares the native root-completion check with HostRuntime. It continues pumping a returned root while child threads remain live. A child interpreter termination uses the upstream scheduler report. Bootstrap replacement remains distinct from game termination.
 
