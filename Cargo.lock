@@ -1731,6 +1731,7 @@ dependencies = [
  "rusty_vp9",
  "serde",
  "serde_json",
+ "shinki-emu-kira-output",
  "symphonia",
  "thiserror 1.0.69",
  "toml_edit",
@@ -5663,7 +5664,7 @@ dependencies = [
 [[package]]
 name = "shinki-emu-abi"
 version = "0.1.0"
-source = "git+https://github.com/Project-Shinkirou/ShinkiEMU-CoreKit?rev=35f7db403eb294afccc65f199e60c99a5656f984#35f7db403eb294afccc65f199e60c99a5656f984"
+source = "git+https://github.com/Project-Shinkirou/ShinkiEMU-CoreKit?rev=de186c4dc8a4c6b5da31b986d3fd4b2b01783e7f#de186c4dc8a4c6b5da31b986d3fd4b2b01783e7f"
 dependencies = [
  "tracing",
  "tracing-log",
@@ -5673,7 +5674,7 @@ dependencies = [
 [[package]]
 name = "shinki-emu-build"
 version = "0.1.0"
-source = "git+https://github.com/Project-Shinkirou/ShinkiEMU-CoreKit?rev=35f7db403eb294afccc65f199e60c99a5656f984#35f7db403eb294afccc65f199e60c99a5656f984"
+source = "git+https://github.com/Project-Shinkirou/ShinkiEMU-CoreKit?rev=de186c4dc8a4c6b5da31b986d3fd4b2b01783e7f#de186c4dc8a4c6b5da31b986d3fd4b2b01783e7f"
 dependencies = [
  "anyhow",
  "cc",
@@ -5702,6 +5703,7 @@ dependencies = [
  "serde_json",
  "shinki-emu-abi",
  "shinki-emu-build",
+ "shinki-emu-kira-output",
  "tracing",
 ]
 
@@ -5713,6 +5715,14 @@ dependencies = [
  "js-sys",
  "shinki-emu-abi",
  "wasm-bindgen",
+]
+
+[[package]]
+name = "shinki-emu-kira-output"
+version = "0.1.0"
+source = "git+https://github.com/Project-Shinkirou/ShinkiEMU-CoreKit?rev=de186c4dc8a4c6b5da31b986d3fd4b2b01783e7f#de186c4dc8a4c6b5da31b986d3fd4b2b01783e7f"
+dependencies = [
+ "shinki-emu-abi",
 ]
 
 [[package]]

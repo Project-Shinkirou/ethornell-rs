@@ -10,7 +10,7 @@ erasing_op = "allow"
 
 [features]
 default = []
-shinki-host = ["runtime", "dep:winit-core", "image/ico"]
+shinki-host = ["runtime", "dep:shinki-emu-kira-output", "dep:winit-core", "image/ico"]
 runtime = [
     "dep:serde_json", "dep:toml_edit", "dep:pelite", "dep:libc", "dep:getrandom",
     "dep:na_mpeg2_decoder", "dep:rusty_vp9", "dep:rusty_av1d", "dep:rust_h264",
@@ -28,6 +28,7 @@ nfs = ["runtime", "dep:game-network", "game-network/nfs"]
 smb = ["runtime", "dep:game-network", "game-network/smb"]
 
 [dependencies]
+shinki-emu-kira-output = { git = "https://github.com/Project-Shinkirou/ShinkiEMU-CoreKit", rev = "de186c4dc8a4c6b5da31b986d3fd4b2b01783e7f", optional = true }
 winit-core = { version = "0.31.0-beta.3", optional = true }
 byteorder = "1"
 encoding_rs = "0.8"

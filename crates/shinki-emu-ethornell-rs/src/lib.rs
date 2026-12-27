@@ -40,7 +40,7 @@ const fn bytes(text: &'static str) -> Bytes {
         len: text.len(),
     }
 }
-struct Schema([ConfigField; 5]);
+struct Schema([ConfigField; 6]);
 // These pointers refer exclusively to immutable library-lifetime string literals.
 unsafe impl Sync for Schema {}
 const fn field(
@@ -145,6 +145,7 @@ static SCHEMA: Schema = Schema([
             value(VALUE_INTEGER, Bytes::EMPTY),
         )
     },
+    shinki_emu_kira_output::field(),
 ]);
 struct Formats([Bytes; 1]);
 unsafe impl Sync for Formats {}
@@ -162,8 +163,13 @@ unsafe fn parse_configuration(
     unsafe { validate_config(&SCHEMA.0, entries) }
         .map_err(|e| failure(INVALID_ARGUMENT, e.reason))?;
     let mut config = OpenConfiguration::default();
+    let mut audio = "native";
     for entry in entries {
         match unsafe { entry.id.text(128) }.map_err(|s| failure(s, "invalid configuration ID"))? {
+            "headless_audio_device" => {
+                audio = unsafe { entry.value.text.text(128) }
+                    .map_err(|s| failure(s, "invalid audio device"))?;
+            }
             "trace" => config.trace = entry.value.integer != 0,
             "fail_on_stub" => config.fail_on_stub = entry.value.integer != 0,
             "text_encoding" => {
@@ -185,6 +191,9 @@ unsafe fn parse_configuration(
             "font_index" => config.display.font_index = entry.value.integer as u32,
             _ => unreachable!("schema validates configuration IDs"),
         }
+    }
+    if !shinki_emu_kira_output::validate(audio) {
+        return Err(failure(INVALID_ARGUMENT, "audio device does not match isolated host"));
     }
     Ok(config)
 }
@@ -1433,6 +1442,15 @@ mod localization_config_tests {
             },
         }
     }
+    #[test]
+    fn clocked_output_requires_isolated_selection() {
+        let entries = [text("headless_audio_device", VALUE_ENUM, "nullaudiodevice")];
+        assert_eq!(
+            unsafe { parse_configuration(&entries) }.is_ok(),
+            shinki_emu_kira_output::requested()
+        );
+    }
+
     #[test]
     fn configured_display_encoding_reaches_the_native_decoder() {
         let entries = [text("text_encoding", VALUE_ENUM, "gbk")];

@@ -17,11 +17,17 @@ mod wave_master;
 mod streamed;
 /// Desktop/mobile use cpal; web and native consoles pull the shared mixer.
 #[cfg(not(any(target_arch = "wasm32", target_os = "vita", target_os = "horizon", target_os = "android", target_os = "ios")))]
-pub type PlatformBackend = DefaultBackend;
+pub type NativeBackend = DefaultBackend;
 #[cfg(any(target_os = "android", target_os = "ios"))]
-pub type PlatformBackend = mobile_output::MobileOutput;
+pub type NativeBackend = mobile_output::MobileOutput;
 #[cfg(any(target_arch = "wasm32", target_os = "vita", target_os = "horizon"))]
-pub type PlatformBackend = pump::PumpBackend;
+pub type NativeBackend = pump::PumpBackend;
+#[cfg(feature = "shinki-host")]
+mod shinki_output;
+#[cfg(feature = "shinki-host")]
+pub use shinki_output::PlatformBackend;
+#[cfg(not(feature = "shinki-host"))]
+pub type PlatformBackend = NativeBackend;
 use kira::manager::{AudioManager, AudioManagerSettings};
 #[cfg(not(target_arch = "wasm32"))]
 use kira::sound::streaming::{StreamingSoundData, StreamingSoundHandle, StreamingSoundSettings};
