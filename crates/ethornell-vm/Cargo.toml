@@ -28,7 +28,7 @@ nfs = ["runtime", "dep:game-network", "game-network/nfs"]
 smb = ["runtime", "dep:game-network", "game-network/smb"]
 
 [dependencies]
-shinki-emu-kira-output = { git = "https://github.com/Project-Shinkirou/ShinkiEMU-CoreKit", rev = "de186c4dc8a4c6b5da31b986d3fd4b2b01783e7f", optional = true }
+shinki-emu-kira-output = { git = "https://github.com/Project-Shinkirou/ShinkiEMU-CoreKit", rev = "0799e98441e2d7ae71405dd9f212df2a72a4225e", optional = true }
 winit-core = { version = "0.31.0-beta.3", optional = true }
 byteorder = "1"
 encoding_rs = "0.8"
